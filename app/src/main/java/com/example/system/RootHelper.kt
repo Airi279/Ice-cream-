@@ -1,0 +1,535 @@
+package com.example.system
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.graphics.Rect
+import android.util.DisplayMetrics
+import android.view.WindowManager
+import com.example.data.CloneAccount
+import com.example.data.CookieBatchResult
+import com.example.data.CookieCopyFormat
+import com.example.data.CookieInjectResult
+import com.example.data.WindowTileResult
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.concurrent.TimeUnit
+import kotlin.math.ceil
+import kotlin.math.sqrt
+
+object RootHelper {
+
+    private const val TEMP_DB_PATH = "/data/local/tmp/temp_cookies.db"
+    private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z0-9._]+$")
+    private val TASK_ID_REGEX = Regex("""(?:#|id=)(\d+)""")
+
+    private fun cookieDbCandidates(packageName: String): List<String> = listOf(
+        "/data/data/$packageName/app_webview/Default/Cookies",
+        "/data/data/$packageName/WebView/Default/Cookies"
+    )
+
+    private fun isValidPackageName(pkg: String): Boolean =
+        pkg.length in 3..150 && PACKAGE_NAME_REGEX.matches(pkg)
+
+    private fun shQuote(value: String): String =
+        "'" + value.replace("'", "'\"'\"'") + "'"
+
+    data class ShellResult(val exitCode: Int, val output: String)
+
+    fun runSuCommand(command: String, timeoutSec: Long = 10L): ShellResult {
+        return try {
+            val process = ProcessBuilder("su", "-c", command)
+                .redirectErrorStream(true)
+                .start()
+            val finished = process.waitFor(timeoutSec, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                return ShellResult(-1, "timeout")
+            }
+            val output = process.inputStream.bufferedReader().use { it.readText() }.trim()
+            ShellResult(process.exitValue(), output)
+        } catch (e: Exception) {
+            ShellResult(-1, e.message ?: "su failed")
+        }
+    }
+
+    suspend fun isRooted(): Boolean = withContext(Dispatchers.IO) {
+        val result = runSuCommand("id", timeoutSec = 5L)
+        result.exitCode == 0 && result.output.contains("uid=0")
+    }
+
+    suspend fun isProcessRunning(packageName: String): Boolean = withContext(Dispatchers.IO) {
+        if (!isValidPackageName(packageName)) return@withContext false
+        val qPkg = shQuote(packageName)
+        val pidofRes = runSuCommand("pidof $qPkg", timeoutSec = 4L)
+        if (pidofRes.exitCode == 0 && pidofRes.output.isNotBlank()) return@withContext true
+        val psRes = runSuCommand("ps -A -o NAME | grep -Fx $qPkg", timeoutSec = 4L)
+        psRes.exitCode == 0 && psRes.output.isNotBlank()
+    }
+
+    suspend fun forceStopPackage(packageName: String): Boolean = withContext(Dispatchers.IO) {
+        if (!isValidPackageName(packageName)) return@withContext false
+        val res = runSuCommand("am force-stop ${shQuote(packageName)}", timeoutSec = 6L)
+        res.exitCode == 0
+    }
+
+    /**
+     * Enables Android Freeform Multi-Window flags via Root so all clones can be resized & tiled.
+     */
+    fun enableFreeformWindowSupport(): Boolean {
+        val cmd = """
+            settings put global enable_freeform_support 1 &&
+            settings put global force_resizable_activities 1 &&
+            settings put global enable_non_resizable_multi_window 1
+        """.trimIndent()
+        return runSuCommand(cmd, timeoutSec = 6L).exitCode == 0
+    }
+
+    /**
+     * Calculates evenly distributed grid Rect bounds matching the real device display dimensions.
+     */
+    fun computeGridBounds(context: Context, count: Int): List<Rect> {
+        if (count <= 0) return emptyList()
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay?.getRealMetrics(dm)
+        val screenW = dm.widthPixels.coerceAtLeast(720)
+        val screenH = dm.heightPixels.coerceAtLeast(1280)
+
+        // Safe vertical margins for status bar / floating bar / nav bar
+        val topMargin = (screenH * 0.04f).toInt()
+        val bottomMargin = (screenH * 0.06f).toInt()
+        val usableH = (screenH - topMargin - bottomMargin).coerceAtLeast(400)
+
+        val isLandscape = screenW > screenH
+        val cols: Int
+        val rows: Int
+        when {
+            count == 1 -> {
+                cols = 1; rows = 1
+            }
+            count == 2 -> {
+                if (isLandscape) { cols = 2; rows = 1 } else { cols = 1; rows = 2 }
+            }
+            count <= 4 -> {
+                cols = 2; rows = 2
+            }
+            else -> {
+                val base = ceil(sqrt(count.toDouble())).toInt()
+                if (isLandscape) {
+                    cols = base
+                    rows = ceil(count.toDouble() / cols).toInt()
+                } else {
+                    rows = base
+                    cols = ceil(count.toDouble() / rows).toInt()
+                }
+            }
+        }
+
+        val gap = 6
+        val cellW = (screenW - gap * (cols + 1)) / cols
+        val cellH = (usableH - gap * (rows + 1)) / rows
+
+        return List(count) { index ->
+            val r = index / cols
+            val c = index % cols
+            val left = gap + c * (cellW + gap)
+            val top = topMargin + gap + r * (cellH + gap)
+            Rect(left, top, left + cellW, top + cellH)
+        }
+    }
+
+    /**
+     * Finds the Android Task ID for a package name and resizes it to the target Rect bounds.
+     */
+    fun resizePackageTaskBounds(packageName: String, bounds: Rect): Boolean {
+        if (!isValidPackageName(packageName)) return false
+        val taskId = findTaskIdForPackage(packageName) ?: return false
+        val cmd = """
+            am task resize $taskId ${bounds.left} ${bounds.top} ${bounds.right} ${bounds.bottom} 2>/dev/null ||
+            cmd activity stack move-task $taskId 5 true 2>/dev/null || true
+        """.trimIndent()
+        val res = runSuCommand(cmd, timeoutSec = 5L)
+        return res.exitCode == 0
+    }
+
+    private fun findTaskIdForPackage(packageName: String): Int? {
+        val dumpsys = runSuCommand(
+            "dumpsys activity activities | grep -E 'Task\\{|taskId=' | grep -F '$packageName' | head -n 5",
+            timeoutSec = 6L
+        )
+        if (dumpsys.exitCode != 0 || dumpsys.output.isBlank()) return null
+        val match = TASK_ID_REGEX.find(dumpsys.output)
+        return match?.groupValues?.getOrNull(1)?.toIntOrNull()
+    }
+
+    /**
+     * Automatically tiles & resizes every running/enabled clone window into a clean screen grid.
+     */
+    suspend fun tileCloneWindows(
+        context: Context,
+        packageNames: List<String>
+    ): WindowTileResult = withContext(Dispatchers.IO) {
+        if (packageNames.isEmpty()) {
+            return@withContext WindowTileResult(false, 0, "ยังไม่มีตัวโคลนที่เปิดใช้งาน")
+        }
+        if (!isRooted()) {
+            return@withContext WindowTileResult(
+                false,
+                0,
+                "ต้องใช้สิทธิ์ Root (su) เพื่อจัดขนาดและเรียงหน้าต่าง Freeform อัตโนมัติ"
+            )
+        }
+
+        enableFreeformWindowSupport()
+        val gridBounds = computeGridBounds(context, packageNames.size)
+        var tiled = 0
+        packageNames.forEachIndexed { idx, pkg ->
+            val bounds = gridBounds[idx]
+            if (resizePackageTaskBounds(pkg, bounds)) {
+                tiled++
+            }
+        }
+        if (tiled > 0) {
+            WindowTileResult(true, tiled, "จัดขนาดและเรียงหน้าต่างพอดีจอแล้ว $tiled/${packageNames.size} จอ")
+        } else {
+            WindowTileResult(
+                false,
+                0,
+                "เปิดใช้โหมด Freeform แล้ว (ลองกดเปิดเกมทั้งหมดอีกครั้งเพื่อให้หน้าต่างเรียงพอดีจอ)"
+            )
+        }
+    }
+
+    /**
+     * Patches Roblox GlobalBasicSettings_13.xml via Root to enforce lowest graphics & muted audio automatically.
+     */
+    suspend fun applyRobloxLowGraphicsAndMute(
+        packageName: String,
+        lowGraphics: Boolean,
+        muteAudio: Boolean
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!isValidPackageName(packageName)) return@withContext false
+        if (!lowGraphics && !muteAudio) return@withContext true
+
+        val settingsPaths = listOf(
+            "/data/data/$packageName/files/appData/GlobalBasicSettings_13.xml",
+            "/data/data/$packageName/files/GlobalBasicSettings_13.xml"
+        )
+        val sedCommands = buildList {
+            if (lowGraphics) {
+                add("""sed -i 's/<token name="SavedQualityLevel">[0-9]*<\/token>/<token name="SavedQualityLevel">1<\/token>/g' "${'$'}F"""")
+                add("""sed -i 's/<int name="GraphicsQualityLevel">[0-9]*<\/int>/<int name="GraphicsQualityLevel">1<\/int>/g' "${'$'}F"""")
+                add("""sed -i 's/<int name="PerformanceStats">[a-z]*<\/int>/<int name="PerformanceStats">false<\/int>/g' "${'$'}F"""")
+                add("""sed -i 's/<bool name="ReducedMotion">false<\/bool>/<bool name="ReducedMotion">true<\/bool>/g' "${'$'}F"""")
+            }
+            if (muteAudio) {
+                add("""sed -i 's/<float name="MasterVolume">[0-9.]*<\/float>/<float name="MasterVolume">0<\/float>/g' "${'$'}F"""")
+                add("""sed -i 's/<bool name="MasterVolumeMuted">false<\/bool>/<bool name="MasterVolumeMuted">true<\/bool>/g' "${'$'}F"""")
+            }
+        }.joinToString(" && ")
+
+        var applied = false
+        for (path in settingsPaths) {
+            val cmd = """
+                F=${shQuote(path)}
+                if [ -f "${'$'}F" ]; then
+                    $sedCommands
+                    echo UPDATED
+                fi
+            """.trimIndent()
+            val res = runSuCommand(cmd, timeoutSec = 5L)
+            if (res.output.contains("UPDATED")) {
+                applied = true
+            }
+        }
+        applied
+    }
+
+    /**
+     * Copies target clone's Cookies DB -> /data/local/tmp/temp_cookies.db via su
+     * (prevents SQLite Database Locked while the game is running), reads .ROBLOSECURITY,
+     * and deletes temporary files unconditionally.
+     */
+    suspend fun extractRobloSecurityCookie(
+        context: Context,
+        packageName: String
+    ): String? = withContext(Dispatchers.IO) {
+        if (!isValidPackageName(packageName)) return@withContext null
+        val localCacheDb = File(context.cacheDir, "cookie_read_${System.nanoTime()}.db")
+        try {
+            val existingDbPath = findExistingCookieDb(packageName) ?: return@withContext null
+            val qSrc = shQuote(existingDbPath)
+            val qTmp = shQuote(TEMP_DB_PATH)
+
+            val copyCmd = """
+                rm -f $qTmp ${qTmp}-wal ${qTmp}-shm &&
+                cp -f $qSrc $qTmp &&
+                ( [ -f ${qSrc}-wal ] && cp -f ${qSrc}-wal ${qTmp}-wal || true ) &&
+                ( [ -f ${qSrc}-shm ] && cp -f ${qSrc}-shm ${qTmp}-shm || true ) &&
+                chmod 644 $qTmp ${qTmp}-wal ${qTmp}-shm 2>/dev/null || true
+            """.trimIndent()
+            val copyRes = runSuCommand(copyCmd, timeoutSec = 8L)
+            if (copyRes.exitCode != 0) return@withContext null
+
+            val directRead = readCookieFromSqliteFile(File(TEMP_DB_PATH))
+            if (!directRead.isNullOrBlank()) return@withContext directRead
+
+            val qLocal = shQuote(localCacheDb.absolutePath)
+            val uid = android.os.Process.myUid()
+            val mirrorCmd = """
+                cp -f $qTmp $qLocal &&
+                ( [ -f ${qTmp}-wal ] && cp -f ${qTmp}-wal ${qLocal}-wal || true ) &&
+                ( [ -f ${qTmp}-shm ] && cp -f ${qTmp}-shm ${qLocal}-shm || true ) &&
+                chown $uid:$uid $qLocal ${qLocal}-wal ${qLocal}-shm 2>/dev/null || true &&
+                chmod 600 $qLocal ${qLocal}-wal ${qLocal}-shm 2>/dev/null || true
+            """.trimIndent()
+            val mirrorRes = runSuCommand(mirrorCmd, timeoutSec = 8L)
+            if (mirrorRes.exitCode == 0 && localCacheDb.exists()) {
+                return@withContext readCookieFromSqliteFile(localCacheDb)
+            }
+            null
+        } finally {
+            cleanupTempCookies(localCacheDb)
+        }
+    }
+
+    suspend fun extractSelectedCookies(
+        context: Context,
+        accounts: List<CloneAccount>,
+        format: CookieCopyFormat
+    ): CookieBatchResult = withContext(Dispatchers.IO) {
+        val selected = accounts.filter { it.selectedForBatch }
+        val lines = mutableListOf<String>()
+        val failed = mutableListOf<String>()
+        val byPackage = mutableMapOf<String, String>()
+
+        for (account in selected) {
+            val cookie = extractRobloSecurityCookie(context, account.packageName)
+            if (!cookie.isNullOrBlank()) {
+                byPackage[account.packageName] = cookie
+                val formatted = when (format) {
+                    CookieCopyFormat.COOKIE_ONLY -> cookie
+                    CookieCopyFormat.USER_AND_COOKIE -> {
+                        val label = account.robloxUsername.ifBlank { account.packageName }
+                        "$label:$cookie"
+                    }
+                }
+                lines.add(formatted)
+            } else {
+                failed.add(account.packageName)
+            }
+        }
+
+        CookieBatchResult(
+            extractedCount = lines.size,
+            failedPackages = failed,
+            clipboardText = lines.joinToString("\n"),
+            extractedByPackage = byPackage
+        )
+    }
+
+    /**
+     * Injects .ROBLOSECURITY into the specified clone's Cookies DB.
+     */
+    suspend fun injectRobloSecurityCookie(
+        context: Context,
+        packageName: String,
+        rawCookie: String
+    ): CookieInjectResult = withContext(Dispatchers.IO) {
+        if (!isValidPackageName(packageName)) {
+            return@withContext CookieInjectResult(false, "ชื่อ Package Name ไม่ถูกต้อง")
+        }
+        val cookie = rawCookie.trim()
+            .removePrefix(".ROBLOSECURITY=")
+            .trim()
+        if (cookie.length < 20) {
+            return@withContext CookieInjectResult(false, "รูปแบบคุกกี้ .ROBLOSECURITY สั้นเกินไปหรือไม่ถูกต้อง")
+        }
+        if (!isRooted()) {
+            return@withContext CookieInjectResult(false, "ไม่พบสิทธิ์ Root (su) สำหรับเขียนฐานข้อมูล Cookies")
+        }
+
+        val stagedFile = File(context.cacheDir, "cookie_inject_${System.nanoTime()}.db")
+        try {
+            val targetDbPath = findExistingCookieDb(packageName)
+                ?: "/data/data/$packageName/app_webview/Default/Cookies"
+
+            runSuCommand("am force-stop ${shQuote(packageName)}", timeoutSec = 6L)
+
+            val qTarget = shQuote(targetDbPath)
+            val qStaged = shQuote(stagedFile.absolutePath)
+            val appUid = android.os.Process.myUid()
+
+            val existsRes = runSuCommand("[ -f $qTarget ] && echo OK || echo MISSING", timeoutSec = 4L)
+            if (existsRes.output.contains("OK")) {
+                val pullCmd = """
+                    cp -f $qTarget $qStaged &&
+                    ( [ -f ${qTarget}-wal ] && cp -f ${qTarget}-wal ${qStaged}-wal || true ) &&
+                    ( [ -f ${qTarget}-shm ] && cp -f ${qTarget}-shm ${qStaged}-shm || true ) &&
+                    chown $appUid:$appUid $qStaged ${qStaged}-wal ${qStaged}-shm 2>/dev/null || true &&
+                    chmod 600 $qStaged ${qStaged}-wal ${qStaged}-shm 2>/dev/null || true
+                """.trimIndent()
+                runSuCommand(pullCmd, timeoutSec = 8L)
+            }
+
+            val db = SQLiteDatabase.openOrCreateDatabase(stagedFile, null)
+            db.use { sqlite ->
+                val cols = getTableColumns(sqlite, "cookies")
+                if (cols.isEmpty()) {
+                    sqlite.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS cookies (
+                            creation_utc INTEGER NOT NULL,
+                            host_key TEXT NOT NULL,
+                            name TEXT NOT NULL,
+                            value TEXT NOT NULL,
+                            path TEXT NOT NULL,
+                            expires_utc INTEGER NOT NULL,
+                            is_secure INTEGER NOT NULL,
+                            is_httponly INTEGER NOT NULL,
+                            last_access_utc INTEGER NOT NULL,
+                            has_expires INTEGER NOT NULL DEFAULT 1,
+                            is_persistent INTEGER NOT NULL DEFAULT 1,
+                            priority INTEGER NOT NULL DEFAULT 1,
+                            encrypted_value BLOB DEFAULT '',
+                            samesite INTEGER NOT NULL DEFAULT -1,
+                            source_scheme INTEGER NOT NULL DEFAULT 2,
+                            source_port INTEGER NOT NULL DEFAULT 443,
+                            last_update_utc INTEGER NOT NULL DEFAULT 0,
+                            top_frame_site_key TEXT NOT NULL DEFAULT ''
+                        )
+                        """.trimIndent()
+                    )
+                }
+
+                val updatedCols = getTableColumns(sqlite, "cookies")
+                val nowWebKit = (System.currentTimeMillis() / 1000L + 11644473600L) * 1_000_000L
+                val expiresWebKit = nowWebKit + (365L * 24L * 3600L * 1_000_000L)
+
+                sqlite.beginTransaction()
+                try {
+                    sqlite.delete(
+                        "cookies",
+                        "name = ? AND (host_key LIKE ? OR host_key = ?)",
+                        arrayOf(".ROBLOSECURITY", "%.roblox.com", "roblox.com")
+                    )
+
+                    val values = ContentValues()
+                    fun putIfExists(col: String, action: () -> Unit) {
+                        if (updatedCols.contains(col)) action()
+                    }
+                    putIfExists("creation_utc") { values.put("creation_utc", nowWebKit) }
+                    putIfExists("host_key") { values.put("host_key", ".roblox.com") }
+                    putIfExists("name") { values.put("name", ".ROBLOSECURITY") }
+                    putIfExists("value") { values.put("value", cookie) }
+                    putIfExists("path") { values.put("path", "/") }
+                    putIfExists("expires_utc") { values.put("expires_utc", expiresWebKit) }
+                    putIfExists("is_secure") { values.put("is_secure", 1) }
+                    putIfExists("is_httponly") { values.put("is_httponly", 1) }
+                    putIfExists("last_access_utc") { values.put("last_access_utc", nowWebKit) }
+                    putIfExists("has_expires") { values.put("has_expires", 1) }
+                    putIfExists("is_persistent") { values.put("is_persistent", 1) }
+                    putIfExists("priority") { values.put("priority", 1) }
+                    putIfExists("encrypted_value") { values.put("encrypted_value", ByteArray(0)) }
+                    putIfExists("samesite") { values.put("samesite", 0) }
+                    putIfExists("source_scheme") { values.put("source_scheme", 2) }
+                    putIfExists("source_port") { values.put("source_port", 443) }
+                    putIfExists("last_update_utc") { values.put("last_update_utc", nowWebKit) }
+                    putIfExists("top_frame_site_key") { values.put("top_frame_site_key", "") }
+                    putIfExists("source_type") { values.put("source_type", 1) }
+                    putIfExists("has_cross_site_ancestor") { values.put("has_cross_site_ancestor", 0) }
+
+                    sqlite.insertOrThrow("cookies", null, values)
+                    sqlite.setTransactionSuccessful()
+                } finally {
+                    sqlite.endTransaction()
+                }
+            }
+
+            val parentDir = File(targetDbPath).parent ?: "/data/data/$packageName/app_webview/Default"
+            val qParent = shQuote(parentDir)
+            val qTmp = shQuote(TEMP_DB_PATH)
+            val pushCmd = """
+                mkdir -p $qParent &&
+                OWNER=${'$'}(stat -c '%u:%g' /data/data/${shQuote(packageName)} 2>/dev/null || echo '0:0') &&
+                cp -f $qStaged $qTmp &&
+                cp -f $qTmp $qTarget &&
+                rm -f ${qTarget}-wal ${qTarget}-shm &&
+                chown ${'$'}OWNER $qTarget &&
+                chmod 660 $qTarget &&
+                restorecon $qTarget 2>/dev/null || true
+            """.trimIndent()
+            val pushRes = runSuCommand(pushCmd, timeoutSec = 10L)
+            if (pushRes.exitCode != 0) {
+                return@withContext CookieInjectResult(false, "เขียนไฟล์กลับไม่สำเร็จ: ${pushRes.output}")
+            }
+
+            CookieInjectResult(
+                success = true,
+                message = "Inject คุกกี้ลง $packageName และบันทึกไว้ในช่องบัญชีแล้ว"
+            )
+        } catch (e: Exception) {
+            CookieInjectResult(false, "เกิดข้อผิดพลาด: ${e.message ?: "unknown"}")
+        } finally {
+            cleanupTempCookies(stagedFile)
+        }
+    }
+
+    private fun findExistingCookieDb(packageName: String): String? {
+        for (path in cookieDbCandidates(packageName)) {
+            val res = runSuCommand("[ -f ${shQuote(path)} ] && echo FOUND || echo NO", timeoutSec = 4L)
+            if (res.output.contains("FOUND")) return path
+        }
+        return null
+    }
+
+    private fun readCookieFromSqliteFile(file: File): String? {
+        if (!file.exists() || !file.canRead()) return null
+        return runCatching {
+            val db = SQLiteDatabase.openDatabase(
+                file.absolutePath,
+                null,
+                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
+            )
+            db.use { sqlite ->
+                sqlite.rawQuery(
+                    "SELECT value FROM cookies WHERE name = ? AND (host_key LIKE ? OR host_key = ?) ORDER BY last_access_utc DESC LIMIT 1",
+                    arrayOf(".ROBLOSECURITY", "%.roblox.com", "roblox.com")
+                ).use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        cursor.getString(0)?.takeIf { it.isNotBlank() }
+                    } else null
+                }
+            }
+        }.getOrNull()
+    }
+
+    private fun getTableColumns(db: SQLiteDatabase, tableName: String): Set<String> {
+        val cols = mutableSetOf<String>()
+        runCatching {
+            db.rawQuery("PRAGMA table_info($tableName)", null).use { cursor ->
+                val nameIdx = cursor.getColumnIndex("name")
+                while (cursor.moveToNext()) {
+                    if (nameIdx >= 0) cols.add(cursor.getString(nameIdx))
+                }
+            }
+        }
+        return cols
+    }
+
+    private fun cleanupTempCookies(localFile: File) {
+        runCatching {
+            localFile.delete()
+            File(localFile.absolutePath + "-wal").delete()
+            File(localFile.absolutePath + "-shm").delete()
+            File(localFile.absolutePath + "-journal").delete()
+        }
+        runSuCommand(
+            "rm -f ${shQuote(TEMP_DB_PATH)} ${shQuote(TEMP_DB_PATH + "-wal")} ${shQuote(TEMP_DB_PATH + "-shm")} ${shQuote(TEMP_DB_PATH + "-journal")}",
+            timeoutSec = 4L
+        )
+    }
+}

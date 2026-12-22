@@ -1,0 +1,647 @@
+package com.example.ui
+
+import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.AppPreferencesRepository
+import com.example.data.AutoexecFolderInfo
+import com.example.data.CheckMethod
+import com.example.data.CloneAccount
+import com.example.data.CookieCopyFormat
+import com.example.data.WatchdogSettings
+import com.example.service.WatchdogForegroundService
+import com.example.service.WatchdogRuntimeHub
+import com.example.system.AutoexecInstaller
+import com.example.system.RobloxLauncher
+import com.example.system.RootHelper
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val appContext = application.applicationContext
+    private val repository = AppPreferencesRepository(appContext)
+
+    val settings: StateFlow<WatchdogSettings> = repository.settingsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), WatchdogSettings())
+
+    val accounts: StateFlow<List<CloneAccount>> = repository.accountsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val isWatchdogRunning = WatchdogRuntimeHub.isWatchdogRunning
+    val isServerRunning = WatchdogRuntimeHub.isServerRunning
+    val isRooted = WatchdogRuntimeHub.isRooted
+    val isLaunchingAll = WatchdogRuntimeHub.isLaunchingAll
+    val runtimeStates = WatchdogRuntimeHub.runtimeStates
+    val logs = WatchdogRuntimeHub.logs
+    val activeCheckLabel = WatchdogRuntimeHub.activeCheckLabel
+    val activeCheckTimeMs = WatchdogRuntimeHub.activeCheckTimeMs
+    val isOverlayShowing = WatchdogRuntimeHub.isOverlayShowing
+
+    private val _nowMs = MutableStateFlow(System.currentTimeMillis())
+    val nowMs: StateFlow<Long> = _nowMs.asStateFlow()
+
+    private val _autoexecFolders = MutableStateFlow<List<AutoexecFolderInfo>>(emptyList())
+    val autoexecFolders: StateFlow<List<AutoexecFolderInfo>> = _autoexecFolders.asStateFlow()
+
+    private val _hasAllFilesAccess = MutableStateFlow(AutoexecInstaller.hasAllFilesAccess())
+    val hasAllFilesAccess: StateFlow<Boolean> = _hasAllFilesAccess.asStateFlow()
+
+    private val _hasOverlayPermission = MutableStateFlow(checkOverlayPermission())
+    val hasOverlayPermission: StateFlow<Boolean> = _hasOverlayPermission.asStateFlow()
+
+    private val _isBusy = MutableStateFlow(false)
+    val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
+
+    private val _snackbarMessage = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val snackbarMessage: SharedFlow<String> = _snackbarMessage.asSharedFlow()
+
+    init {
+        refreshRootStatus()
+        // Automatically scan com.roblox clones & install Autoexec scripts on app launch
+        scanRobloxClones(autoTriggered = true)
+        viewModelScope.launch {
+            while (isActive) {
+                _nowMs.value = System.currentTimeMillis()
+                delay(1000L)
+            }
+        }
+    }
+
+    private fun checkOverlayPermission(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(appContext)
+
+    fun refreshRootStatus() {
+        viewModelScope.launch {
+            val rooted = RootHelper.isRooted()
+            WatchdogRuntimeHub.setRooted(rooted)
+        }
+    }
+
+    fun refreshPermissionStates() {
+        _hasAllFilesAccess.value = AutoexecInstaller.hasAllFilesAccess()
+        _hasOverlayPermission.value = checkOverlayPermission()
+        refreshAutoexecFolders()
+        if (isWatchdogRunning.value) {
+            WatchdogForegroundService.refreshOverlay(appContext)
+        }
+    }
+
+    fun refreshAutoexecFolders() {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            _autoexecFolders.value = AutoexecInstaller.scanFolders(
+                appContext,
+                s.customAutoexecPaths,
+                s.safTreeUris
+            )
+        }
+    }
+
+    // --- Watchdog Service & Window Tiling Actions ---
+
+    fun toggleWatchdog() {
+        if (isWatchdogRunning.value) {
+            WatchdogForegroundService.stopWatchdog(appContext)
+            emitMessage("สั่งหยุดระบบเฝ้าดู Ice Cream แล้ว")
+        } else {
+            WatchdogForegroundService.startWatchdog(appContext)
+            emitMessage("เริ่มระบบ Local Server :8080, Overlay และ Watchdog แล้ว")
+        }
+    }
+
+    fun startAndLaunchAll(): Boolean {
+        val enabledCount = accounts.value.count { it.enabled }
+        if (enabledCount == 0) {
+            emitMessage("ยังไม่มีตัวโคลนที่เปิดใช้งาน กรุณาไปเพิ่มในแท็บจัดการบัญชี")
+            return false
+        }
+        WatchdogForegroundService.startAndLaunchAll(appContext)
+        return true
+    }
+
+    fun launchAllEnabled() {
+        val enabledCount = accounts.value.count { it.enabled }
+        if (enabledCount == 0) {
+            emitMessage("ยังไม่มีตัวโคลนที่เปิดใช้งาน กรุณาเพิ่มหรือเปิดสวิตช์ในแท็บจัดการบัญชี")
+            return
+        }
+        WatchdogForegroundService.launchAll(appContext)
+        emitMessage("กำลังทยอยเปิดเกมทั้งหมด $enabledCount จอ (พร้อมจัดเรียง & ปรับภาพ/เสียง)...")
+    }
+
+    fun tileAllWindowsNow() {
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val enabled = accounts.value.filter { it.enabled }
+                val res = RootHelper.tileCloneWindows(appContext, enabled.map { it.packageName })
+                emitMessage(res.message)
+                WatchdogRuntimeHub.addLog("TILE", res.message, isError = !res.success)
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun rejoinSingle(packageName: String) {
+        WatchdogForegroundService.rejoinSingle(appContext, packageName)
+        emitMessage("กำลังดึง $packageName เข้าเกมใหม่...")
+    }
+
+    fun clearLogs() {
+        WatchdogRuntimeHub.clearLogs()
+    }
+
+    // --- Settings Actions ---
+
+    fun updateCheckInterval(seconds: Int) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(checkIntervalSec = seconds.coerceIn(3, 120)) }
+        }
+    }
+
+    fun updateDisconnectTimeout(seconds: Int) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(disconnectTimeoutSec = seconds.coerceIn(10, 300)) }
+        }
+    }
+
+    fun updateLaunchDelay(seconds: Int) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(launchDelaySec = seconds.coerceIn(1, 60)) }
+        }
+    }
+
+    fun updateCheckMethod(method: CheckMethod) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(checkMethod = method) }
+            emitMessage("เปลี่ยนรูปแบบการเช็กสถานะเรียบร้อยแล้ว")
+        }
+    }
+
+    fun updateEnableOverlay(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(enableOverlay = enabled) }
+            if (isWatchdogRunning.value) {
+                WatchdogForegroundService.refreshOverlay(appContext)
+            }
+            if (enabled && !checkOverlayPermission()) {
+                emitMessage("กรุณากดอนุญาตสิทธิ์แสดงทับแอปอื่น (Overlay) ก่อนใช้งานแถบลอย")
+            }
+        }
+    }
+
+    fun updateAutoTileWindows(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(autoTileWindows = enabled) }
+            if (enabled) {
+                emitMessage("เปิดจัดขนาดและเรียงหน้าต่างทุกจออัตโนมัติแล้ว")
+            }
+        }
+    }
+
+    fun updateAutoLowGraphics(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(autoLowGraphics = enabled) }
+        }
+    }
+
+    fun updateAutoMuteAudio(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(autoMuteAudio = enabled) }
+        }
+    }
+
+    fun updateCustomUserScript(script: String) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(customUserScript = script) }
+        }
+    }
+
+    fun applyRobloxOptimizerNow() {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            val list = accounts.value
+            if (list.isEmpty()) {
+                emitMessage("ยังไม่มีตัวโคลนในรายการ")
+                return@launch
+            }
+            _isBusy.value = true
+            try {
+                val rooted = RootHelper.isRooted()
+                WatchdogRuntimeHub.setRooted(rooted)
+                if (!rooted) {
+                    emitMessage("ไม่พบสิทธิ์ Root — สคริปต์ Lua จะปรับกราฟิก/เสียงให้อัตโนมัติตอนเข้าเกมแทน")
+                    return@launch
+                }
+                var updated = 0
+                list.forEach { acc ->
+                    if (RootHelper.applyRobloxLowGraphicsAndMute(acc.packageName, s.autoLowGraphics, s.autoMuteAudio)) {
+                        updated++
+                    }
+                }
+                emitMessage("ปรับกราฟิกต่ำสุด/ปิดเสียงผ่านไฟล์ระบบสำเร็จ $updated/${list.size} จอ")
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun updateCopyFormat(format: CookieCopyFormat) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(copyFormat = format) }
+        }
+    }
+
+    fun addCustomAutoexecPath(rawPath: String) {
+        val trimmed = rawPath.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            repository.updateSettings {
+                it.copy(customAutoexecPaths = (it.customAutoexecPaths + trimmed).distinct())
+            }
+            refreshAutoexecFolders()
+            emitMessage("เพิ่มโฟลเดอร์ Autoexec กำหนดเองแล้ว")
+        }
+    }
+
+    fun removeCustomAutoexecPath(path: String) {
+        viewModelScope.launch {
+            repository.updateSettings {
+                it.copy(customAutoexecPaths = it.customAutoexecPaths.filterNot { p -> p == path })
+            }
+            refreshAutoexecFolders()
+        }
+    }
+
+    fun addSafTreeUri(uri: Uri) {
+        viewModelScope.launch {
+            repository.updateSettings {
+                it.copy(safTreeUris = (it.safTreeUris + uri.toString()).distinct())
+            }
+            refreshAutoexecFolders()
+            emitMessage("เพิ่มโฟลเดอร์ผ่าน SAF แล้ว")
+        }
+    }
+
+    fun removeSafTreeUri(uriStr: String) {
+        viewModelScope.launch {
+            repository.updateSettings {
+                it.copy(safTreeUris = it.safTreeUris.filterNot { u -> u == uriStr })
+            }
+            refreshAutoexecFolders()
+        }
+    }
+
+    fun installAutoexecScript() {
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val s = repository.settingsFlow.first()
+                val res = AutoexecInstaller.installToAllTargets(
+                    context = appContext,
+                    customPaths = s.customAutoexecPaths,
+                    safTreeUris = s.safTreeUris,
+                    autoLowGraphics = s.autoLowGraphics,
+                    autoMuteAudio = s.autoMuteAudio,
+                    customUserScript = s.customUserScript
+                )
+                _autoexecFolders.value = res.updatedFolders
+                if (res.successCount > 0) {
+                    val customNote = if (s.customUserScript.isNotBlank()) " + สคริปต์ของคุณ" else ""
+                    emitMessage("ติดตั้ง ${AutoexecInstaller.SCRIPT_FILE_NAME}$customNote สำเร็จ ${res.successCount} โฟลเดอร์")
+                } else {
+                    emitMessage("ติดตั้งไม่สำเร็จ กรุณาอนุญาตสิทธิ์พื้นที่จัดเก็บหรือเลือกโฟลเดอร์ผ่าน SAF")
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    // --- Account & Cookie Manager Actions ---
+
+    /**
+     * Scans com.roblox* clones AND automatically installs Autoexec scripts into detected executor folders.
+     */
+    fun scanRobloxClones(autoTriggered: Boolean = false) {
+        viewModelScope.launch {
+            if (!autoTriggered) _isBusy.value = true
+            try {
+                val scanned = RobloxLauncher.scanInstalledClones(appContext)
+                var addedCount = 0
+                if (scanned.isNotEmpty()) {
+                    repository.updateAccounts { current ->
+                        val existingMap = current.associateBy { it.packageName }
+                        val merged = current.toMutableList()
+                        for (item in scanned) {
+                            if (!existingMap.containsKey(item.packageName)) {
+                                merged.add(item)
+                                addedCount++
+                            }
+                        }
+                        merged.sortedBy { it.packageName.lowercase() }
+                    }
+                }
+
+                // Auto-install Autoexec scripts automatically when scanning clones / launching app
+                val s = repository.settingsFlow.first()
+                val installRes = AutoexecInstaller.installToAllTargets(
+                    context = appContext,
+                    customPaths = s.customAutoexecPaths,
+                    safTreeUris = s.safTreeUris,
+                    autoLowGraphics = s.autoLowGraphics,
+                    autoMuteAudio = s.autoMuteAudio,
+                    customUserScript = s.customUserScript
+                )
+                _autoexecFolders.value = installRes.updatedFolders
+
+                val cloneSummary = if (scanned.isEmpty()) {
+                    "ไม่พบแอป com.roblox ในเครื่อง"
+                } else if (addedCount > 0) {
+                    "พบแอปโคลน ${scanned.size} ตัว (เพิ่มใหม่ $addedCount)"
+                } else {
+                    "พบแอปโคลน ${scanned.size} ตัว (มีครบแล้ว)"
+                }
+                val scriptSummary = if (installRes.successCount > 0) {
+                    " • ใส่สคริปต์ออโต้ ${installRes.successCount} โฟลเดอร์"
+                } else ""
+
+                if (!autoTriggered) {
+                    emitMessage(cloneSummary + scriptSummary)
+                }
+                WatchdogRuntimeHub.addLog(
+                    if (autoTriggered) "AUTO" else "SCAN",
+                    cloneSummary + scriptSummary
+                )
+            } finally {
+                if (!autoTriggered) _isBusy.value = false
+            }
+        }
+    }
+
+    fun toggleSelectAll(selectAll: Boolean) {
+        viewModelScope.launch {
+            repository.updateAccounts { list ->
+                list.map { it.copy(selectedForBatch = selectAll) }
+            }
+        }
+    }
+
+    fun toggleAccountSelection(packageName: String) {
+        viewModelScope.launch {
+            repository.updateAccounts { list ->
+                list.map {
+                    if (it.packageName == packageName) {
+                        it.copy(selectedForBatch = !it.selectedForBatch)
+                    } else it
+                }
+            }
+        }
+    }
+
+    fun toggleAccountEnabled(packageName: String, enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateAccounts { list ->
+                list.map {
+                    if (it.packageName == packageName) it.copy(enabled = enabled) else it
+                }
+            }
+        }
+    }
+
+    fun updateAccountTarget(packageName: String, placeId: String, vipLink: String) {
+        viewModelScope.launch {
+            repository.updateAccounts { list ->
+                list.map {
+                    if (it.packageName == packageName) {
+                        it.copy(placeId = placeId.trim(), vipLink = vipLink.trim())
+                    } else it
+                }
+            }
+            emitMessage("บันทึก Place ID / ลิงก์ VIP ของ $packageName แล้ว")
+        }
+    }
+
+    fun removeAccount(packageName: String) {
+        viewModelScope.launch {
+            repository.updateAccounts { list ->
+                list.filterNot { it.packageName == packageName }
+            }
+            WatchdogRuntimeHub.removePackage(packageName)
+            emitMessage("ลบรายการ $packageName แล้ว")
+        }
+    }
+
+    fun extractAndCopySelectedCookies() {
+        viewModelScope.launch {
+            val currentAccounts = accounts.value
+            val selectedCount = currentAccounts.count { it.selectedForBatch }
+            if (selectedCount == 0) {
+                emitMessage("กรุณาติ๊กเลือกตัวโคลนอย่างน้อย 1 รายการก่อนดึงคุกกี้")
+                return@launch
+            }
+            _isBusy.value = true
+            try {
+                val rooted = RootHelper.isRooted()
+                WatchdogRuntimeHub.setRooted(rooted)
+                if (!rooted) {
+                    emitMessage("ไม่พบสิทธิ์ Root (su) ไม่สามารถดึงไฟล์ Cookies จาก /data/data ได้")
+                    return@launch
+                }
+
+                val format = settings.value.copyFormat
+                val result = RootHelper.extractSelectedCookies(appContext, currentAccounts, format)
+
+                if (result.extractedCount > 0) {
+                    // Save extracted cookies inside each account card locally
+                    repository.updateSavedCookiesBatch(result.extractedByPackage)
+
+                    val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    val clip = ClipData.newPlainText("roblox_cookies", result.clipboardText)
+                    clipboard.setPrimaryClip(clip)
+                    val extra = if (result.failedPackages.isNotEmpty()) {
+                        " (ไม่สำเร็จ ${result.failedPackages.size} จอ)"
+                    } else ""
+                    emitMessage("ดึง บันทึก และคัดลอกคุกกี้สำเร็จ ${result.extractedCount}/$selectedCount ไอดีแล้ว$extra")
+                    WatchdogRuntimeHub.addLog(
+                        "COOKIES",
+                        "ดึงและบันทึกคุกกี้สำเร็จ ${result.extractedCount} ไอดี และลบไฟล์ชั่วคราวแล้ว"
+                    )
+                } else {
+                    emitMessage("ไม่พบค่า .ROBLOSECURITY ในตัวโคลนที่เลือก")
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun extractSingleCookieToAccount(packageName: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val rooted = RootHelper.isRooted()
+                WatchdogRuntimeHub.setRooted(rooted)
+                if (!rooted) {
+                    emitMessage("ไม่พบสิทธิ์ Root (su)")
+                    return@launch
+                }
+                val cookie = RootHelper.extractRobloSecurityCookie(appContext, packageName)
+                if (!cookie.isNullOrBlank()) {
+                    repository.updateSavedCookie(packageName, cookie)
+                    emitMessage("ดึงและบันทึกคุกกี้ของ $packageName ไว้ในช่องบัญชีแล้ว")
+                } else {
+                    emitMessage("ไม่พบค่า .ROBLOSECURITY ใน $packageName")
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun injectCookieAndSave(
+        packageName: String,
+        rawCookie: String,
+        launchAfter: Boolean = false
+    ) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val report = com.example.system.CookieParser.parseBulkText(rawCookie)
+                val parsedEntry = report.entries.firstOrNull()
+                val cleaned = parsedEntry?.cookie
+                    ?: rawCookie.trim().removePrefix(".ROBLOSECURITY=").trim()
+                val result = RootHelper.injectRobloSecurityCookie(appContext, packageName, cleaned)
+                if (result.success) {
+                    repository.updateSavedCookie(packageName, cleaned)
+                    if (!parsedEntry?.username.isNullOrBlank()) {
+                        repository.updateKnownUsername(packageName, parsedEntry!!.username, "")
+                    }
+                    if (launchAfter) {
+                        WatchdogForegroundService.rejoinSingle(appContext, packageName)
+                    }
+                }
+                emitMessage(result.message)
+                WatchdogRuntimeHub.addLog(
+                    packageName,
+                    result.message,
+                    isError = !result.success
+                )
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    /**
+     * Batch logs in all ticked clones in order using parsed cookie entries,
+     * saving both .ROBLOSECURITY and detected username (never password!) locally per clone.
+     */
+    fun batchInjectCookiesAndSave(
+        targetPackages: List<String>,
+        entries: List<com.example.system.ParsedCookieEntry>,
+        launchAfter: Boolean
+    ) {
+        if (targetPackages.isEmpty() || entries.isEmpty()) {
+            emitMessage("กรุณาติ๊กเลือกตัวโคลนและวางคุกกี้อย่างน้อย 1 รายการ")
+            return
+        }
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val rooted = RootHelper.isRooted()
+                WatchdogRuntimeHub.setRooted(rooted)
+                if (!rooted) {
+                    emitMessage("ไม่พบสิทธิ์ Root (su) ไม่สามารถ Inject คุกกี้ได้")
+                    return@launch
+                }
+
+                val pairCount = minOf(targetPackages.size, entries.size)
+                var successCount = 0
+                val delayMs = repository.settingsFlow.first().launchDelaySec * 1000L
+
+                for (i in 0 until pairCount) {
+                    val pkg = targetPackages[i]
+                    val entry = entries[i]
+                    val result = RootHelper.injectRobloSecurityCookie(appContext, pkg, entry.cookie)
+                    if (result.success) {
+                        successCount++
+                        repository.updateSavedCookie(pkg, entry.cookie)
+                        if (entry.username.isNotBlank()) {
+                            repository.updateKnownUsername(pkg, entry.username, "")
+                        }
+                        if (launchAfter) {
+                            WatchdogForegroundService.rejoinSingle(appContext, pkg)
+                            if (i < pairCount - 1) delay(delayMs)
+                        }
+                    }
+                    WatchdogRuntimeHub.addLog(pkg, result.message, isError = !result.success)
+                }
+
+                val summary = if (launchAfter) {
+                    "ล็อกอิน บันทึกคุกกี้ และเปิดเกมสำเร็จ $successCount/$pairCount จอ"
+                } else {
+                    "ล็อกอินและบันทึกคุกกี้สำเร็จ $successCount/$pairCount จอ"
+                }
+                emitMessage(summary)
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun copyCleanCookies(entries: List<com.example.system.ParsedCookieEntry>, includeUsername: Boolean) {
+        if (entries.isEmpty()) {
+            emitMessage("ยังไม่พบคุกกี้ที่คัดแยกได้")
+            return
+        }
+        val text = com.example.system.CookieParser.formatCleanCookies(entries, includeUsername)
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("clean_roblox_cookies", text))
+        emitMessage("คัดลอกคุกกี้ที่คัดแยกแล้วจำนวน ${entries.size} อันลง Clipboard")
+    }
+
+    fun clearSavedCookie(packageName: String) {
+        viewModelScope.launch {
+            repository.updateSavedCookie(packageName, "")
+            emitMessage("ล้างคุกกี้ที่บันทึกไว้ของ $packageName แล้ว")
+        }
+    }
+
+    fun copySingleCookie(cookie: String) {
+        if (cookie.isBlank()) return
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("roblox_cookie", cookie))
+        emitMessage("คัดลอกคุกกี้ลง Clipboard แล้ว")
+    }
+
+    fun copyLuaScriptToClipboard() {
+        val s = settings.value
+        val script = AutoexecInstaller.buildHeartbeatLuaScript(s.autoLowGraphics, s.autoMuteAudio)
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("rejoin_heartbeat_lua", script))
+        emitMessage("คัดลอกโค้ด rejoin_heartbeat.lua ลง Clipboard แล้ว")
+    }
+
+    private fun emitMessage(message: String) {
+        _snackbarMessage.tryEmit(message)
+    }
+}
