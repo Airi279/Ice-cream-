@@ -276,11 +276,13 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
                 )
 
                 AppTab.SETTINGS -> SettingsScreen(
+                    accounts = accounts,
                     settings = settings,
                     autoexecFolders = autoexecFolders,
                     hasAllFilesAccess = hasAllFilesAccess,
                     hasOverlayPermission = hasOverlayPermission,
                     isBusy = isBusy,
+                    onBatchUpdateTarget = viewModel::batchUpdateTarget,
                     onCheckIntervalChange = viewModel::updateCheckInterval,
                     onDisconnectTimeoutChange = viewModel::updateDisconnectTimeout,
                     onLaunchDelayChange = viewModel::updateLaunchDelay,
@@ -320,8 +322,6 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
                     onToggleSelectAll = viewModel::toggleSelectAll,
                     onToggleSelection = viewModel::toggleAccountSelection,
                     onToggleEnabled = viewModel::toggleAccountEnabled,
-                    onUpdateTarget = viewModel::updateAccountTarget,
-                    onBatchUpdateTarget = viewModel::batchUpdateTarget,
                     onCopyFormatChange = viewModel::updateCopyFormat,
                     onExtractSelectedCookies = viewModel::extractAndCopySelectedCookies,
                     onExtractSingleCookie = viewModel::extractSingleCookieToAccount,

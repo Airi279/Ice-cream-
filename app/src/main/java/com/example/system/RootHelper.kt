@@ -95,8 +95,8 @@ object RootHelper {
         val dm = DisplayMetrics()
         @Suppress("DEPRECATION")
         wm.defaultDisplay?.getRealMetrics(dm)
-        val screenW = dm.widthPixels.coerceAtLeast(720)
-        val screenH = dm.heightPixels.coerceAtLeast(1280)
+        val screenW = if (dm.widthPixels > 0) dm.widthPixels else 1080
+        val screenH = if (dm.heightPixels > 0) dm.heightPixels else 1920
 
         // Safe vertical margins for status bar / floating bar / nav bar
         val topMargin = (screenH * 0.04f).toInt()

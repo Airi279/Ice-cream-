@@ -75,6 +75,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.AutoexecFolderInfo
 import com.example.data.CheckMethod
+import com.example.data.CloneAccount
 import com.example.data.WatchdogSettings
 import com.example.system.AutoexecInstaller
 import com.example.ui.components.CaramelPillButton
@@ -100,11 +101,13 @@ import kotlin.math.roundToInt
 
 @Composable
 fun SettingsScreen(
+    accounts: List<CloneAccount>,
     settings: WatchdogSettings,
     autoexecFolders: List<AutoexecFolderInfo>,
     hasAllFilesAccess: Boolean,
     hasOverlayPermission: Boolean,
     isBusy: Boolean,
+    onBatchUpdateTarget: (List<String>, String, String, Boolean) -> Unit,
     onCheckIntervalChange: (Int) -> Unit,
     onDisconnectTimeoutChange: (Int) -> Unit,
     onLaunchDelayChange: (Int) -> Unit,
@@ -131,12 +134,17 @@ fun SettingsScreen(
     var customScriptDraft by remember(settings.customUserScript) {
         mutableStateOf(settings.customUserScript)
     }
+    var mapSelectedPackages by remember { mutableStateOf(setOf<String>()) }
+    val allPkgSet = remember(accounts) { accounts.map { it.packageName }.toSet() }
+    val activeFolders = remember(autoexecFolders) {
+        autoexecFolders.filter { it.exists || it.scriptInstalled || it.isCustom || it.safUri != null }
+    }
     val hasUnsavedCustomScript = customScriptDraft != settings.customUserScript
 
     Column(modifier = modifier.fillMaxSize()) {
         MeltingChocolateDripHeader(
             title = "ตั้งค่า & Autoexec",
-            subtitle = "แถบสถานะลอย จัดเรียงจอ ปรับ Roblox และสคริปต์ของคุณ"
+            subtitle = "เลขแมพ • สคริปต์ของคุณ • เวลาตรวจสอบ"
         )
 
         Box(
@@ -156,163 +164,25 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
 
-            // Section 1: Floating Overlay & Auto-Tile Windows
-            item {
-                SectionCard(
-                    icon = Icons.Outlined.Layers,
-                    title = "แถบสถานะลอย & จัดเรียงหน้าต่าง",
-                    accent = EmeraldPrimary
-                ) {
-                    ToggleOptionRow(
-                        title = "แสดงแถบสถานะลอยล่างจอ (ลากหลบได้)",
-                        subtitle = "โชว์จุดสีเขียว สถานะที่กำลังเช็ก และเวลาแบบเรียลไทม์บนทุกจอเกม",
-                        checked = settings.enableOverlay,
-                        onCheckedChange = onEnableOverlayChange,
-                        testTag = "toggle_overlay_switch"
-                    )
-                    if (!hasOverlayPermission) {
-                        OutlinedButton(
-                            onClick = onRequestOverlayPermission,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("grant_overlay_button"),
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.7f))
-                        ) {
-                            Text(
-                                text = stringResource(R.string.btn_grant_overlay),
-                                color = AmberWarning
-                            )
-                        }
-                    }
-                    HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.5f))
-                    ToggleOptionRow(
-                        title = "จัดขนาด & เรียงหน้าต่างทุกจออัตโนมัติ",
-                        subtitle = "เปิดโหมด Freeform ผ่าน Root และจัดเรียงจอเกมเป็นตารางพอดีจอเมื่อกดเปิด",
-                        checked = settings.autoTileWindows,
-                        onCheckedChange = onAutoTileWindowsChange,
-                        testTag = "toggle_auto_tile_switch"
-                    )
-                }
+            // Section 1: Map / Place ID & VIP Server Setup (Top #1)
+            item(key = "section_map_target") {
+                BatchMapTargetCard(
+                    accounts = accounts,
+                    selectedPackages = mapSelectedPackages.intersect(allPkgSet),
+                    onTogglePackage = { pkg ->
+                        val current = mapSelectedPackages.intersect(allPkgSet)
+                        mapSelectedPackages = if (pkg in current) current - pkg else current + pkg
+                    },
+                    onToggleSelectAll = {
+                        val current = mapSelectedPackages.intersect(allPkgSet)
+                        mapSelectedPackages = if (current.size == allPkgSet.size) emptySet() else allPkgSet
+                    },
+                    onApplyBatchTarget = onBatchUpdateTarget
+                )
             }
 
-            // Section 2: Auto Roblox Optimizer (Lowest Graphics & Mute Audio)
-            item {
-                SectionCard(
-                    icon = Icons.Rounded.Tune,
-                    title = "ตั้งค่า Roblox อัตโนมัติ (ลดแลค/ปิดเสียง)",
-                    accent = CyanSecondary
-                ) {
-                    ToggleOptionRow(
-                        title = "กราฟิกต่ำสุดอัตโนมัติ (Quality Level 1)",
-                        subtitle = "ปรับค่าใน GlobalBasicSettings_13.xml และปิดเงา/เอฟเฟกต์ผ่านสคริปต์ Lua",
-                        checked = settings.autoLowGraphics,
-                        onCheckedChange = onAutoLowGraphicsChange,
-                        testTag = "toggle_low_graphics_switch"
-                    )
-                    HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.5f))
-                    ToggleOptionRow(
-                        title = "ปิดเสียงเกมอัตโนมัติ (Mute Audio)",
-                        subtitle = "ตั้ง MasterVolume = 0 และ MasterVolumeMuted = true ให้ทุกตัวโคลน",
-                        checked = settings.autoMuteAudio,
-                        onCheckedChange = onAutoMuteAudioChange,
-                        testTag = "toggle_mute_audio_switch"
-                    )
-                    FilledTonalButton(
-                        onClick = onApplyOptimizerNow,
-                        enabled = !isBusy,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("apply_optimizer_now_button"),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = CyanContainer,
-                            contentColor = CyanSecondary
-                        )
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.GridView,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("ปรับกราฟิกต่ำสุด & ปิดเสียงทุกตัวโคลนทันที")
-                    }
-                }
-            }
-
-            // Section 3: Watchdog Timers
-            item {
-                SectionCard(
-                    icon = Icons.Rounded.Timer,
-                    title = stringResource(R.string.settings_watchdog_title),
-                    accent = EmeraldPrimary
-                ) {
-                    TimerSliderControl(
-                        label = stringResource(R.string.settings_check_interval),
-                        value = settings.checkIntervalSec,
-                        range = 3..120,
-                        hint = "ค่าเริ่มต้น 10 วินาที",
-                        testTagPrefix = "check_interval",
-                        onValueChange = onCheckIntervalChange
-                    )
-                    HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.5f))
-                    TimerSliderControl(
-                        label = stringResource(R.string.settings_disconnect_timeout),
-                        value = settings.disconnectTimeoutSec,
-                        range = 10..300,
-                        hint = "ค่าเริ่มต้น 40 วินาที",
-                        testTagPrefix = "disconnect_timeout",
-                        onValueChange = onDisconnectTimeoutChange
-                    )
-                    HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.5f))
-                    TimerSliderControl(
-                        label = stringResource(R.string.settings_launch_delay),
-                        value = settings.launchDelaySec,
-                        range = 1..60,
-                        hint = "ค่าเริ่มต้น 5 วินาทีต่อจอ",
-                        testTagPrefix = "launch_delay",
-                        onValueChange = onLaunchDelayChange
-                    )
-                }
-            }
-
-            // Section 4: Check Method Radio Group
-            item {
-                SectionCard(
-                    icon = Icons.Rounded.RadioButtonChecked,
-                    title = stringResource(R.string.settings_method_title),
-                    accent = CyanSecondary
-                ) {
-                    CheckMethodOptionRow(
-                        selected = settings.checkMethod == CheckMethod.HEARTBEAT,
-                        title = stringResource(R.string.method_heartbeat),
-                        subtitle = "รับสัญญาณ POST จากสคริปต์ในเกมเข้า 127.0.0.1:8080",
-                        tag = "method_heartbeat",
-                        onClick = { onCheckMethodChange(CheckMethod.HEARTBEAT) }
-                    )
-                    CheckMethodOptionRow(
-                        selected = settings.checkMethod == CheckMethod.PROCESS,
-                        title = stringResource(R.string.method_process),
-                        subtitle = "ใช้คำสั่ง su pidof เช็กว่าตัวแอปโคลนยังรันอยู่หรือไม่",
-                        tag = "method_process",
-                        onClick = { onCheckMethodChange(CheckMethod.PROCESS) }
-                    )
-                    CheckMethodOptionRow(
-                        selected = settings.checkMethod == CheckMethod.HYBRID,
-                        title = stringResource(R.string.method_hybrid),
-                        subtitle = "ยืนยันทั้งสัญญาณ Heartbeat และ Process ป้องกันค้างหน้าโหลด",
-                        tag = "method_hybrid",
-                        recommended = true,
-                        onClick = { onCheckMethodChange(CheckMethod.HYBRID) }
-                    )
-                }
-            }
-
-            // Section 5: Autoexec Installer + Custom User Lua Script
-            item {
+            // Section 2: Custom User Lua Script + Autoexec Installer (#2)
+            item(key = "section_autoexec") {
                 SectionCard(
                     icon = Icons.Rounded.FolderSpecial,
                     title = stringResource(R.string.settings_autoexec_title),
@@ -376,7 +246,7 @@ fun SettingsScreen(
                             color = CyanSecondary
                         )
                         Text(
-                            text = "วางสคริปต์ฟาร์ม/รันหลักของคุณที่นี่ ระบบจะเขียนลงทุกโฟลเดอร์ Autoexec พร้อมไฟล์ heartbeat อัตโนมัติ",
+                            text = "วางสคริปต์ฟาร์ม/รันหลักของคุณที่นี่ ระบบจะเขียนลงโฟลเดอร์ Autoexec แยกจากไฟล์ heartbeat",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextMuted
                         )
@@ -536,14 +406,14 @@ fun SettingsScreen(
                         )
                     }
 
-                    // Folder List Header
+                    // Active Executor Folder List ONLY (hide unused executors)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "โฟลเดอร์ตัวรันที่สแกน (${autoexecFolders.size})",
+                            text = "โฟลเดอร์ตัวรันที่ใช้งาน (${activeFolders.size})",
                             style = MaterialTheme.typography.titleSmall,
                             color = TextSecondary
                         )
@@ -560,16 +430,179 @@ fun SettingsScreen(
                         }
                     }
 
-                    autoexecFolders.forEach { folder ->
-                        AutoexecFolderRow(
-                            folder = folder,
-                            onRemove = if (folder.isCustom) {
-                                {
-                                    if (folder.safUri != null) onRemoveSafUri(folder.safUri)
-                                    else onRemoveCustomPath(folder.path)
-                                }
-                            } else null
+                    if (activeFolders.isEmpty()) {
+                        Text(
+                            text = "ยังไม่พบโฟลเดอร์ตัวรันในเครื่อง (กดเพิ่มเองหรือเพิ่มผ่าน SAF ได้)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextMuted
                         )
+                    } else {
+                        activeFolders.forEach { folder ->
+                            AutoexecFolderRow(
+                                folder = folder,
+                                onRemove = if (folder.isCustom) {
+                                    {
+                                        if (folder.safUri != null) onRemoveSafUri(folder.safUri)
+                                        else onRemoveCustomPath(folder.path)
+                                    }
+                                } else null
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Section 3: Watchdog Timers (#3)
+            item(key = "section_timers") {
+                SectionCard(
+                    icon = Icons.Rounded.Timer,
+                    title = stringResource(R.string.settings_watchdog_title),
+                    accent = EmeraldPrimary
+                ) {
+                    TimerSliderControl(
+                        label = stringResource(R.string.settings_check_interval),
+                        value = settings.checkIntervalSec,
+                        range = 3..120,
+                        hint = "ค่าเริ่มต้น 10 วินาที",
+                        testTagPrefix = "check_interval",
+                        onValueChange = onCheckIntervalChange
+                    )
+                    HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.5f))
+                    TimerSliderControl(
+                        label = stringResource(R.string.settings_disconnect_timeout),
+                        value = settings.disconnectTimeoutSec,
+                        range = 10..300,
+                        hint = "ค่าเริ่มต้น 40 วินาที",
+                        testTagPrefix = "disconnect_timeout",
+                        onValueChange = onDisconnectTimeoutChange
+                    )
+                    HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.5f))
+                    TimerSliderControl(
+                        label = stringResource(R.string.settings_launch_delay),
+                        value = settings.launchDelaySec,
+                        range = 1..60,
+                        hint = "ค่าเริ่มต้น 5 วินาทีต่อจอ",
+                        testTagPrefix = "launch_delay",
+                        onValueChange = onLaunchDelayChange
+                    )
+                }
+            }
+
+            // Section 4: Check Method Radio Group
+            item(key = "section_method") {
+                SectionCard(
+                    icon = Icons.Rounded.RadioButtonChecked,
+                    title = stringResource(R.string.settings_method_title),
+                    accent = CyanSecondary
+                ) {
+                    CheckMethodOptionRow(
+                        selected = settings.checkMethod == CheckMethod.HEARTBEAT,
+                        title = stringResource(R.string.method_heartbeat),
+                        subtitle = "รับสัญญาณ POST จากสคริปต์ในเกมเข้า 127.0.0.1:8080",
+                        tag = "method_heartbeat",
+                        onClick = { onCheckMethodChange(CheckMethod.HEARTBEAT) }
+                    )
+                    CheckMethodOptionRow(
+                        selected = settings.checkMethod == CheckMethod.PROCESS,
+                        title = stringResource(R.string.method_process),
+                        subtitle = "ใช้คำสั่ง su pidof เช็กว่าตัวแอปโคลนยังรันอยู่หรือไม่",
+                        tag = "method_process",
+                        onClick = { onCheckMethodChange(CheckMethod.PROCESS) }
+                    )
+                    CheckMethodOptionRow(
+                        selected = settings.checkMethod == CheckMethod.HYBRID,
+                        title = stringResource(R.string.method_hybrid),
+                        subtitle = "ยืนยันทั้งสัญญาณ Heartbeat และ Process ป้องกันค้างหน้าโหลด",
+                        tag = "method_hybrid",
+                        recommended = true,
+                        onClick = { onCheckMethodChange(CheckMethod.HYBRID) }
+                    )
+                }
+            }
+
+            // Section 5: Floating Overlay & Auto-Tile Windows
+            item(key = "section_overlay") {
+                SectionCard(
+                    icon = Icons.Outlined.Layers,
+                    title = "แถบสถานะลอย & จัดเรียงหน้าต่าง",
+                    accent = EmeraldPrimary
+                ) {
+                    ToggleOptionRow(
+                        title = "แสดงแถบสถานะลอยล่างจอ (ลากหลบได้)",
+                        subtitle = "โชว์จุดสีเขียว สถานะที่กำลังเช็ก และเวลาแบบเรียลไทม์บนทุกจอเกม",
+                        checked = settings.enableOverlay,
+                        onCheckedChange = onEnableOverlayChange,
+                        testTag = "toggle_overlay_switch"
+                    )
+                    if (!hasOverlayPermission) {
+                        OutlinedButton(
+                            onClick = onRequestOverlayPermission,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("grant_overlay_button"),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.7f))
+                        ) {
+                            Text(
+                                text = stringResource(R.string.btn_grant_overlay),
+                                color = AmberWarning
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.5f))
+                    ToggleOptionRow(
+                        title = "จัดขนาด & เรียงหน้าต่างทุกจออัตโนมัติ",
+                        subtitle = "เปิดโหมด Freeform ผ่าน Root และจัดเรียงจอเกมเป็นตารางพอดีจอเมื่อกดเปิด",
+                        checked = settings.autoTileWindows,
+                        onCheckedChange = onAutoTileWindowsChange,
+                        testTag = "toggle_auto_tile_switch"
+                    )
+                }
+            }
+
+            // Section 6: Auto Roblox Optimizer (Lowest Graphics & Mute Audio)
+            item(key = "section_optimizer") {
+                SectionCard(
+                    icon = Icons.Rounded.Tune,
+                    title = "ตั้งค่า Roblox อัตโนมัติ (ลดแลค/ปิดเสียง)",
+                    accent = CyanSecondary
+                ) {
+                    ToggleOptionRow(
+                        title = "กราฟิกต่ำสุดอัตโนมัติ (Quality Level 1)",
+                        subtitle = "ปรับค่าใน GlobalBasicSettings_13.xml และปิดเงา/เอฟเฟกต์ผ่านสคริปต์ Lua",
+                        checked = settings.autoLowGraphics,
+                        onCheckedChange = onAutoLowGraphicsChange,
+                        testTag = "toggle_low_graphics_switch"
+                    )
+                    HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.5f))
+                    ToggleOptionRow(
+                        title = "ปิดเสียงเกมอัตโนมัติ (Mute Audio)",
+                        subtitle = "ตั้ง MasterVolume = 0 และ MasterVolumeMuted = true ให้ทุกตัวโคลน",
+                        checked = settings.autoMuteAudio,
+                        onCheckedChange = onAutoMuteAudioChange,
+                        testTag = "toggle_mute_audio_switch"
+                    )
+                    FilledTonalButton(
+                        onClick = onApplyOptimizerNow,
+                        enabled = !isBusy,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("apply_optimizer_now_button"),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = CyanContainer,
+                            contentColor = CyanSecondary
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.GridView,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("ปรับกราฟิกต่ำสุด & ปิดเสียงทุกตัวโคลนทันที")
                     }
                 }
             }

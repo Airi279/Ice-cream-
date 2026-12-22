@@ -93,8 +93,7 @@ import com.example.ui.theme.WaffleBorder
 
 private enum class AccountsSection(val label: String, val tag: String) {
     CLONES("เลือกจอโคลน", "accounts_tab_clones"),
-    COOKIE_LOGIN("ล็อกอินคุกกี้", "accounts_tab_cookie"),
-    MAP_TARGET("ตั้งค่ารหัสแมพ", "accounts_tab_map")
+    COOKIE_LOGIN("ล็อกอินคุกกี้", "accounts_tab_cookie")
 }
 
 @Composable
@@ -106,8 +105,6 @@ fun AccountsScreen(
     onToggleSelectAll: (Boolean) -> Unit,
     onToggleSelection: (String) -> Unit,
     onToggleEnabled: (String, Boolean) -> Unit,
-    onUpdateTarget: (String, String, String) -> Unit,
-    onBatchUpdateTarget: (List<String>, String, String, Boolean) -> Unit,
     onCopyFormatChange: (CookieCopyFormat) -> Unit,
     onExtractSelectedCookies: () -> Unit,
     onExtractSingleCookie: (String) -> Unit,
@@ -121,15 +118,13 @@ fun AccountsScreen(
 ) {
     var activeSection by rememberSaveable { mutableStateOf(AccountsSection.CLONES) }
 
-    // Independent selection states for Cookie Login and Map ID setup
+    // Independent selection state for Cookie Login
     var cookieSelectedPackages by remember { mutableStateOf(setOf<String>()) }
-    var mapSelectedPackages by remember { mutableStateOf(setOf<String>()) }
 
-    // Clean up deleted packages from independent sets
+    // Clean up deleted packages from selection set
     val allPkgSet = remember(accounts) { accounts.map { it.packageName }.toSet() }
     LaunchedEffect(allPkgSet) {
         cookieSelectedPackages = cookieSelectedPackages.intersect(allPkgSet)
-        mapSelectedPackages = mapSelectedPackages.intersect(allPkgSet)
     }
 
     val selectedCount = remember(accounts) { accounts.count { it.selectedForBatch } }
@@ -141,7 +136,7 @@ fun AccountsScreen(
     Column(modifier = modifier.fillMaxSize()) {
         MeltingChocolateDripHeader(
             title = "จัดการบัญชี",
-            subtitle = "แยกเลือกจอโคลน • ล็อกอินคุกกี้ • ตั้งค่ารหัสแมพ"
+            subtitle = "แยกเลือกจอโคลน • ล็อกอินคุกกี้หลายจอ"
         )
 
         Box(
@@ -314,45 +309,6 @@ fun AccountsScreen(
                                     onOpenInjectDialog = { injectTarget = account },
                                     onReInjectSaved = {
                                         onInjectCookieAndSave(account.packageName, account.savedCookie, false)
-                                    }
-                                )
-                            }
-                        }
-                    }
-
-                    AccountsSection.MAP_TARGET -> {
-                        item(key = "map_target_batch") {
-                            BatchMapTargetCard(
-                                accounts = accounts,
-                                selectedPackages = mapSelectedPackages,
-                                onTogglePackage = { pkg ->
-                                    mapSelectedPackages = if (pkg in mapSelectedPackages) {
-                                        mapSelectedPackages - pkg
-                                    } else mapSelectedPackages + pkg
-                                },
-                                onToggleSelectAll = {
-                                    mapSelectedPackages = if (mapSelectedPackages.size == accounts.size) {
-                                        emptySet()
-                                    } else allPkgSet
-                                },
-                                onApplyBatchTarget = onBatchUpdateTarget
-                            )
-                        }
-
-                        if (accounts.isNotEmpty()) {
-                            item(key = "map_single_header") {
-                                Text(
-                                    text = "แก้ไขรหัสแมพแยกรายจอ (${accounts.size})",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = TextPrimary,
-                                    modifier = Modifier.padding(top = 4.dp)
-                                )
-                            }
-                            items(items = accounts, key = { "map_${it.packageName}" }) { account ->
-                                SingleMapTargetCard(
-                                    account = account,
-                                    onSaveTarget = { placeId, vipLink ->
-                                        onUpdateTarget(account.packageName, placeId, vipLink)
                                     }
                                 )
                             }
