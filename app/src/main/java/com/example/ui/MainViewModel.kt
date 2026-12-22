@@ -17,12 +17,20 @@ import com.example.data.AutoexecFolderInfo
 import com.example.data.CheckMethod
 import com.example.data.CloneAccount
 import com.example.data.CookieCopyFormat
+import com.example.data.DeviceMode
+import com.example.data.RemoteCloudConfig
+import com.example.data.RemoteCommand
+import com.example.data.VaultAccountEntry
+import com.example.data.VaultCategory
 import com.example.data.WatchdogSettings
 import com.example.service.WatchdogForegroundService
 import com.example.service.WatchdogRuntimeHub
 import com.example.system.AutoexecInstaller
+import com.example.system.CookieParser
+import com.example.system.FirebaseVaultClient
 import com.example.system.RobloxLauncher
 import com.example.system.RootHelper
+import java.util.UUID
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,6 +54,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val accounts: StateFlow<List<CloneAccount>> = repository.accountsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val vaultEntries: StateFlow<List<VaultAccountEntry>> = repository.vaultEntriesFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val workerSnapshots = WatchdogRuntimeHub.workerSnapshots
+    val syncStatusText = WatchdogRuntimeHub.syncStatusText
 
     val isWatchdogRunning = WatchdogRuntimeHub.isWatchdogRunning
     val isServerRunning = WatchdogRuntimeHub.isServerRunning
@@ -79,13 +93,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val snackbarMessage: SharedFlow<String> = _snackbarMessage.asSharedFlow()
 
     init {
-        refreshRootStatus()
-        // Automatically scan com.roblox clones & install Autoexec scripts on app launch
-        scanRobloxClones(autoTriggered = true)
+        viewModelScope.launch {
+            val initialSettings = repository.settingsFlow.first()
+            if (initialSettings.deviceMode == DeviceMode.WORKER) {
+                refreshRootStatus()
+                scanRobloxClones(autoTriggered = true)
+            } else if (initialSettings.isSyncConfigured) {
+                syncVaultAndWorkersInternal(initialSettings, showFeedback = false)
+            }
+        }
         viewModelScope.launch {
             while (isActive) {
                 _nowMs.value = System.currentTimeMillis()
                 delay(1000L)
+            }
+        }
+        // Lightweight 5s auto-poll when in Master Mode and Firebase sync is configured
+        viewModelScope.launch {
+            while (isActive) {
+                val s = repository.settingsFlow.first()
+                if (s.deviceMode == DeviceMode.MASTER && s.isSyncConfigured) {
+                    syncVaultAndWorkersInternal(s, showFeedback = false)
+                }
+                delay(5_000L)
             }
         }
     }
@@ -689,6 +719,371 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("rejoin_heartbeat_lua", script))
         emitMessage("คัดลอกโค้ด rejoin_heartbeat.lua ลง Clipboard แล้ว")
+    }
+
+    // --- Master / Worker Sync & 4-Category Cookie Vault ---
+
+    fun updateDeviceMode(mode: DeviceMode) {
+        viewModelScope.launch {
+            repository.ensureDeviceId()
+            repository.updateSettings { it.copy(deviceMode = mode) }
+            val s = repository.settingsFlow.first()
+            if (mode == DeviceMode.MASTER) {
+                // Stop local Root watchdog, HTTP 8080 server, and floating overlay completely on Master Phone
+                if (isWatchdogRunning.value || isServerRunning.value || isOverlayShowing.value) {
+                    WatchdogForegroundService.stopWatchdog(appContext)
+                }
+                emitMessage("สลับเป็นโหมดเครื่องหลัก (Master) แล้ว")
+                if (s.isSyncConfigured) {
+                    syncVaultAndWorkersInternal(s, showFeedback = false)
+                }
+            } else {
+                emitMessage("สลับเป็นโหมดเครื่องฟาร์ม (Cloud Worker) แล้ว")
+                refreshRootStatus()
+                scanRobloxClones(autoTriggered = true)
+            }
+        }
+    }
+
+    fun saveSyncConfig(passcode: String, firebaseDbUrl: String, deviceName: String) {
+        viewModelScope.launch {
+            val id = repository.ensureDeviceId()
+            repository.updateSettings {
+                it.copy(
+                    syncPasscode = passcode.trim(),
+                    firebaseDbUrl = firebaseDbUrl.trim().trimEnd('/'),
+                    deviceName = deviceName.trim().ifEmpty { "Cloud-01" },
+                    deviceId = id
+                )
+            }
+            emitMessage("บันทึกการตั้งค่าห้องซิงก์ถาวรแล้ว")
+        }
+    }
+
+    fun testFirebaseConnection(firebaseDbUrl: String, passcode: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val res = FirebaseVaultClient.testConnection(firebaseDbUrl, passcode)
+                res.onSuccess { msg ->
+                    emitMessage(msg)
+                    WatchdogRuntimeHub.setSyncStatusText("เชื่อมต่อ Firebase พร้อมใช้งาน")
+                }.onFailure { err ->
+                    emitMessage("เชื่อมต่อไม่สำเร็จ: ${err.message}")
+                    WatchdogRuntimeHub.setSyncStatusText("เชื่อมต่อไม่สำเร็จ")
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun syncMasterNow() {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            if (!s.isSyncConfigured) {
+                emitMessage("กรุณาใส่ Firebase DB URL และรหัสห้องซิงก์ก่อน")
+                return@launch
+            }
+            _isBusy.value = true
+            try {
+                syncVaultAndWorkersInternal(s, showFeedback = true)
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    private suspend fun syncVaultAndWorkersInternal(s: WatchdogSettings, showFeedback: Boolean) {
+        val workersRes = FirebaseVaultClient.fetchWorkers(s.firebaseDbUrl, s.syncPasscode)
+        val accountsRes = FirebaseVaultClient.fetchAllAccounts(s.firebaseDbUrl, s.syncPasscode)
+        workersRes.onSuccess { WatchdogRuntimeHub.setWorkerSnapshots(it) }
+        accountsRes.onSuccess { remoteList ->
+            repository.replaceVaultEntries(remoteList)
+            WatchdogRuntimeHub.setVaultEntries(remoteList)
+        }
+        if (workersRes.isSuccess && accountsRes.isSuccess) {
+            val count = workersRes.getOrNull()?.size ?: 0
+            WatchdogRuntimeHub.setSyncStatusText("ซิงก์ล่าสุดแล้ว • $count เครื่องคลาวด์")
+            if (showFeedback) emitMessage("ซิงก์ข้อมูลจากห้องส่วนตัวสำเร็จ ($count เครื่องคลาวด์)")
+        } else if (showFeedback) {
+            val err = workersRes.exceptionOrNull()?.message ?: accountsRes.exceptionOrNull()?.message ?: "unknown"
+            emitMessage("ซิงก์ไม่สำเร็จ: $err")
+        }
+    }
+
+    fun addVaultBulk(rawText: String, targetCategory: VaultCategory) {
+        val parsed = CookieParser.parseVaultEntries(rawText, targetCategory)
+        if (parsed.isEmpty()) {
+            emitMessage("ไม่พบคุกกี้ที่ถูกต้องในข้อความที่วาง (รองรับ id:pass:cookie หรือ cookie ล้วน)")
+            return
+        }
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val existingCookies = repository.vaultEntriesFlow.first().map { it.cookie }.toSet()
+                val newEntries = parsed.filterNot { it.cookie in existingCookies }
+                if (newEntries.isEmpty()) {
+                    emitMessage("รายการคุกกี้ทั้งหมดมีอยู่ในคลังแล้ว")
+                    return@launch
+                }
+                repository.updateVaultEntries { current -> newEntries + current }
+                val updated = repository.vaultEntriesFlow.first()
+                WatchdogRuntimeHub.setVaultEntries(updated)
+
+                val s = repository.settingsFlow.first()
+                if (s.isSyncConfigured) {
+                    FirebaseVaultClient.upsertAccountsBatch(s.firebaseDbUrl, s.syncPasscode, newEntries)
+                }
+                emitMessage("เพิ่ม ${newEntries.size} ไอดีเข้าหมวด '${targetCategory.label}' เรียบร้อยแล้ว")
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun moveVaultCategory(entry: VaultAccountEntry, targetCategory: VaultCategory) {
+        viewModelScope.launch {
+            val updatedEntry = entry.copy(
+                category = targetCategory,
+                assignedDevice = if (targetCategory == VaultCategory.READY || targetCategory == VaultCategory.INVALID) "" else entry.assignedDevice,
+                assignedPackage = if (targetCategory == VaultCategory.READY || targetCategory == VaultCategory.INVALID) "" else entry.assignedPackage,
+                updatedAtMs = System.currentTimeMillis()
+            )
+            repository.updateVaultEntries { list ->
+                list.map { if (it.id == entry.id) updatedEntry else it }
+            }
+            val s = repository.settingsFlow.first()
+            if (s.isSyncConfigured) {
+                FirebaseVaultClient.upsertAccount(s.firebaseDbUrl, s.syncPasscode, updatedEntry)
+            }
+            emitMessage("ย้าย ${entry.displayName()} ไปหมวด '${targetCategory.label}' แล้ว")
+        }
+    }
+
+    fun deleteVaultEntry(entry: VaultAccountEntry) {
+        viewModelScope.launch {
+            repository.updateVaultEntries { list -> list.filterNot { it.id == entry.id } }
+            val s = repository.settingsFlow.first()
+            if (s.isSyncConfigured) {
+                FirebaseVaultClient.deleteAccount(s.firebaseDbUrl, s.syncPasscode, entry.id)
+            }
+            emitMessage("ลบ ${entry.displayName()} ออกจากคลังแล้ว")
+        }
+    }
+
+    fun copyVaultCategoryAll(category: VaultCategory) {
+        val list = vaultEntries.value.filter { it.category == category }
+        if (list.isEmpty()) {
+            emitMessage("ไม่มีรายการให้คัดลอกในหมวด '${category.label}'")
+            return
+        }
+        val text = list.joinToString("\n") { it.toRawLine() }
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("vault_${category.key}", text))
+        emitMessage("คัดลอกทั้งหมด ${list.size} ไอดีจากหมวด '${category.label}' แล้ว")
+    }
+
+    fun copyVaultIdPass(entry: VaultAccountEntry) {
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("vault_idpass", entry.toIdPassLine()))
+        emitMessage("คัดลอก id:pass ของ ${entry.displayName()} แล้ว")
+    }
+
+    fun deployEntryToFreeSlot(entry: VaultAccountEntry, preferredDeviceId: String? = null) {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            if (!s.isSyncConfigured) {
+                emitMessage("กรุณาตั้งค่า Firebase URL และรหัสห้องซิงก์ในหน้าตั้งค่าก่อนส่งเข้าคลาวด์")
+                return@launch
+            }
+            val workers = workerSnapshots.value
+            val chosenWorker = when {
+                !preferredDeviceId.isNullOrBlank() -> workers.firstOrNull { it.deviceId == preferredDeviceId }
+                else -> workers.filter { it.freeSlots > 0 }.maxByOrNull { it.freeSlots }
+                    ?: workers.maxByOrNull { it.updatedAtMs }
+            }
+            val targetId = chosenWorker?.deviceId ?: "ANY"
+            val targetLabel = chosenWorker?.deviceName ?: "คลาวด์ที่มีจอว่าง"
+            val defaultPlace = accounts.value.firstOrNull { it.placeId.isNotBlank() }?.placeId.orEmpty()
+            val cmd = RemoteCommand(
+                id = "cmd_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                action = RemoteCommand.ACTION_DEPLOY_ENTRY,
+                targetDeviceId = targetId,
+                entryId = entry.id,
+                placeId = entry.placeId.ifBlank { defaultPlace },
+                createdAtMs = System.currentTimeMillis()
+            )
+            _isBusy.value = true
+            try {
+                FirebaseVaultClient.upsertAccount(s.firebaseDbUrl, s.syncPasscode, entry)
+                val res = FirebaseVaultClient.enqueueCommand(s.firebaseDbUrl, s.syncPasscode, cmd)
+                res.onSuccess {
+                    emitMessage("ส่งคำสั่ง Deploy ${entry.displayName()} -> $targetLabel แล้ว")
+                }.onFailure { err ->
+                    emitMessage("ส่งคำสั่ง Deploy ไม่สำเร็จ: ${err.message}")
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun remoteLogoutSlot(targetDeviceId: String, targetPackage: String, entryId: String) {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            if (!s.isSyncConfigured) {
+                emitMessage("ยังไม่ได้ตั้งค่าการซิงก์ Firebase")
+                return@launch
+            }
+            val cmd = RemoteCommand(
+                id = "cmd_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                action = RemoteCommand.ACTION_REMOTE_LOGOUT,
+                targetDeviceId = targetDeviceId.ifBlank { "ANY" },
+                targetPackage = targetPackage,
+                entryId = entryId,
+                createdAtMs = System.currentTimeMillis()
+            )
+            _isBusy.value = true
+            try {
+                FirebaseVaultClient.enqueueCommand(s.firebaseDbUrl, s.syncPasscode, cmd)
+                    .onSuccess {
+                        emitMessage("ส่งคำสั่งล็อกเอาต์ไปยังเครื่องคลาวด์แล้ว (คืนจอว่าง + ย้ายกลับพร้อมใช้)")
+                    }
+                    .onFailure { err ->
+                        emitMessage("ส่งคำสั่งล็อกเอาต์ไม่สำเร็จ: ${err.message}")
+                    }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun remoteLogoutVaultEntry(entry: VaultAccountEntry) {
+        val matchedWorker = workerSnapshots.value.firstOrNull { w ->
+            w.deviceName.equals(entry.assignedDevice, ignoreCase = true) ||
+                w.deviceId == entry.assignedDevice ||
+                w.slotStatuses.any { it.entryId == entry.id }
+        }
+        remoteLogoutSlot(
+            targetDeviceId = matchedWorker?.deviceId ?: entry.assignedDevice.ifBlank { "ANY" },
+            targetPackage = entry.assignedPackage,
+            entryId = entry.id
+        )
+    }
+
+    fun clearVaultCategory(category: VaultCategory) {
+        viewModelScope.launch {
+            val toDelete = vaultEntries.value.filter { it.category == category }
+            if (toDelete.isEmpty()) return@launch
+            _isBusy.value = true
+            try {
+                repository.updateVaultEntries { list -> list.filterNot { it.category == category } }
+                val s = repository.settingsFlow.first()
+                if (s.isSyncConfigured) {
+                    toDelete.forEach { entry ->
+                        FirebaseVaultClient.deleteAccount(s.firebaseDbUrl, s.syncPasscode, entry.id)
+                    }
+                }
+                emitMessage("ล้างรายการทั้งหมด ${toDelete.size} ไอดีในหมวด '${category.label}' แล้ว")
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun deployAllFreeSlots() {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            if (!s.isSyncConfigured) {
+                emitMessage("กรุณาตั้งค่า Firebase URL และรหัสห้องซิงก์ในหน้าตั้งค่ารีโมตก่อน")
+                return@launch
+            }
+            val ready = vaultEntries.value.filter { it.category == VaultCategory.READY }
+            if (ready.isEmpty()) {
+                emitMessage("ไม่มีคุกกี้ในหมวด 'พร้อมใช้งาน' สำหรับส่งเข้าจอว่าง")
+                return@launch
+            }
+            val freeWorkers = workerSnapshots.value.filter { it.freeSlots > 0 }
+            if (freeWorkers.isEmpty()) {
+                emitMessage("ยังไม่พบจอว่างบนคลาวด์ กรุณารอเครื่องฟาร์มซิงก์สถานะเข้ามา")
+                return@launch
+            }
+
+            // Build ordered queue of target deviceIds matching every available free slot
+            val slotQueue = buildList {
+                freeWorkers.forEach { worker ->
+                    repeat(worker.freeSlots) { add(worker.deviceId) }
+                }
+            }
+            val count = minOf(ready.size, slotQueue.size)
+            val defaultPlace = accounts.value.firstOrNull { it.placeId.isNotBlank() }?.placeId.orEmpty()
+
+            _isBusy.value = true
+            try {
+                var sent = 0
+                for (i in 0 until count) {
+                    val entry = ready[i]
+                    val targetDeviceId = slotQueue[i]
+                    val cmd = RemoteCommand(
+                        id = "cmd_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                        action = RemoteCommand.ACTION_DEPLOY_ENTRY,
+                        targetDeviceId = targetDeviceId,
+                        entryId = entry.id,
+                        placeId = entry.placeId.ifBlank { defaultPlace },
+                        createdAtMs = System.currentTimeMillis() + i
+                    )
+                    FirebaseVaultClient.upsertAccount(s.firebaseDbUrl, s.syncPasscode, entry)
+                    if (FirebaseVaultClient.enqueueCommand(s.firebaseDbUrl, s.syncPasscode, cmd).isSuccess) {
+                        sent++
+                    }
+                }
+                emitMessage("ส่งคำสั่ง Deploy เข้าทุกจอว่างสำเร็จ $sent/$count จอแล้ว")
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun pushRemoteConfigToCloud(config: RemoteCloudConfig) {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            if (!s.isSyncConfigured) {
+                emitMessage("กรุณาใส่ Firebase DB URL และรหัสห้องซิงก์ก่อนส่งการตั้งค่า")
+                return@launch
+            }
+            val stamped = config.copy(
+                checkIntervalSec = config.checkIntervalSec.coerceIn(3, 120),
+                disconnectTimeoutSec = config.disconnectTimeoutSec.coerceIn(10, 300),
+                launchDelaySec = config.launchDelaySec.coerceIn(1, 60),
+                updatedAtMs = System.currentTimeMillis()
+            )
+            // Persist locally on Master too so reopening Master shows the last pushed values
+            repository.updateSettings { current ->
+                current.copy(
+                    checkIntervalSec = stamped.checkIntervalSec,
+                    disconnectTimeoutSec = stamped.disconnectTimeoutSec,
+                    launchDelaySec = stamped.launchDelaySec,
+                    autoTileWindows = stamped.autoTileWindows,
+                    autoLowGraphics = stamped.autoLowGraphics,
+                    autoMuteAudio = stamped.autoMuteAudio,
+                    customUserScript = stamped.customUserScript
+                )
+            }
+            _isBusy.value = true
+            try {
+                FirebaseVaultClient.pushRemoteConfig(s.firebaseDbUrl, s.syncPasscode, stamped)
+                    .onSuccess {
+                        emitMessage("อัปเดตการตั้งค่า & สคริปต์ไปยังคลาวด์โฟนทุกเครื่องเรียบร้อยแล้ว!")
+                        WatchdogRuntimeHub.setSyncStatusText("Push Config ล่าสุดแล้ว")
+                    }
+                    .onFailure { err ->
+                        emitMessage("ส่งการตั้งค่าไปคลาวด์ไม่สำเร็จ: ${err.message}")
+                    }
+            } finally {
+                _isBusy.value = false
+            }
+        }
     }
 
     private fun emitMessage(message: String) {

@@ -6,21 +6,22 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 private val Context.iceCreamDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "ice_cream_prefs"
 )
 
 /**
- * Local-only DataStore persistence for watchdog settings, custom Lua scripts,
- * and clone account records (including local saved cookie requested by user).
- * Strictly local — zero external network transmission.
+ * Local DataStore persistence for watchdog settings, Master/Worker sync configuration,
+ * custom Lua scripts, clone account records, and the 4-category cookie vault.
  */
 class AppPreferencesRepository(private val context: Context) {
 
@@ -37,7 +38,14 @@ class AppPreferencesRepository(private val context: Context) {
         val AUTO_LOW_GRAPHICS = booleanPreferencesKey("auto_low_graphics")
         val AUTO_MUTE_AUDIO = booleanPreferencesKey("auto_mute_audio")
         val CUSTOM_USER_SCRIPT = stringPreferencesKey("custom_user_script")
+        val DEVICE_MODE = stringPreferencesKey("device_mode")
+        val SYNC_PASSCODE = stringPreferencesKey("sync_passcode")
+        val FIREBASE_DB_URL = stringPreferencesKey("firebase_db_url")
+        val DEVICE_NAME = stringPreferencesKey("device_name")
+        val DEVICE_ID = stringPreferencesKey("device_id")
+        val LAST_APPLIED_REMOTE_CONFIG_MS = longPreferencesKey("last_applied_remote_config_ms")
         val CLONE_ACCOUNTS = stringPreferencesKey("clone_accounts_json")
+        val VAULT_ENTRIES = stringPreferencesKey("vault_entries_json")
     }
 
     val settingsFlow: Flow<WatchdogSettings> = context.iceCreamDataStore.data.map { prefs ->
@@ -46,6 +54,25 @@ class AppPreferencesRepository(private val context: Context) {
 
     val accountsFlow: Flow<List<CloneAccount>> = context.iceCreamDataStore.data.map { prefs ->
         parseAccounts(prefs[Keys.CLONE_ACCOUNTS])
+    }
+
+    val vaultEntriesFlow: Flow<List<VaultAccountEntry>> = context.iceCreamDataStore.data.map { prefs ->
+        parseVaultEntries(prefs[Keys.VAULT_ENTRIES])
+    }
+
+    suspend fun ensureDeviceId(): String {
+        var resolved = ""
+        context.iceCreamDataStore.edit { prefs ->
+            val existing = prefs[Keys.DEVICE_ID].orEmpty().trim()
+            if (existing.isNotEmpty()) {
+                resolved = existing
+            } else {
+                val created = "dev-${UUID.randomUUID().toString().replace("-", "").take(12)}"
+                prefs[Keys.DEVICE_ID] = created
+                resolved = created
+            }
+        }
+        return resolved
     }
 
     suspend fun updateSettings(transform: (WatchdogSettings) -> WatchdogSettings) {
@@ -64,6 +91,14 @@ class AppPreferencesRepository(private val context: Context) {
             prefs[Keys.AUTO_LOW_GRAPHICS] = updated.autoLowGraphics
             prefs[Keys.AUTO_MUTE_AUDIO] = updated.autoMuteAudio
             prefs[Keys.CUSTOM_USER_SCRIPT] = updated.customUserScript
+            prefs[Keys.DEVICE_MODE] = updated.deviceMode.storageKey
+            prefs[Keys.SYNC_PASSCODE] = updated.syncPasscode.trim()
+            prefs[Keys.FIREBASE_DB_URL] = updated.firebaseDbUrl.trim().trimEnd('/')
+            prefs[Keys.DEVICE_NAME] = updated.deviceName.trim().ifEmpty { "Cloud-01" }
+            if (updated.deviceId.isNotBlank()) {
+                prefs[Keys.DEVICE_ID] = updated.deviceId.trim()
+            }
+            prefs[Keys.LAST_APPLIED_REMOTE_CONFIG_MS] = updated.lastAppliedRemoteConfigMs
         }
     }
 
@@ -75,12 +110,38 @@ class AppPreferencesRepository(private val context: Context) {
         }
     }
 
+    suspend fun updateVaultEntries(transform: (List<VaultAccountEntry>) -> List<VaultAccountEntry>) {
+        context.iceCreamDataStore.edit { prefs ->
+            val current = parseVaultEntries(prefs[Keys.VAULT_ENTRIES])
+            val updated = transform(current)
+            prefs[Keys.VAULT_ENTRIES] = encodeVaultEntries(updated)
+        }
+    }
+
+    suspend fun replaceVaultEntries(entries: List<VaultAccountEntry>) {
+        context.iceCreamDataStore.edit { prefs ->
+            prefs[Keys.VAULT_ENTRIES] = encodeVaultEntries(entries)
+        }
+    }
+
     suspend fun updateSavedCookie(packageName: String, cookie: String) {
         context.iceCreamDataStore.edit { prefs ->
             val current = parseAccounts(prefs[Keys.CLONE_ACCOUNTS])
             val updated = current.map { acc ->
                 if (acc.packageName == packageName) {
                     acc.copy(savedCookie = cookie.trim())
+                } else acc
+            }
+            prefs[Keys.CLONE_ACCOUNTS] = encodeAccounts(updated)
+        }
+    }
+
+    suspend fun updateActiveVaultBinding(packageName: String, entryId: String, cookie: String) {
+        context.iceCreamDataStore.edit { prefs ->
+            val current = parseAccounts(prefs[Keys.CLONE_ACCOUNTS])
+            val updated = current.map { acc ->
+                if (acc.packageName == packageName) {
+                    acc.copy(activeVaultEntryId = entryId, savedCookie = cookie.trim())
                 } else acc
             }
             prefs[Keys.CLONE_ACCOUNTS] = encodeAccounts(updated)
@@ -133,7 +194,13 @@ class AppPreferencesRepository(private val context: Context) {
             autoTileWindows = prefs[Keys.AUTO_TILE_WINDOWS] ?: true,
             autoLowGraphics = prefs[Keys.AUTO_LOW_GRAPHICS] ?: true,
             autoMuteAudio = prefs[Keys.AUTO_MUTE_AUDIO] ?: true,
-            customUserScript = prefs[Keys.CUSTOM_USER_SCRIPT] ?: ""
+            customUserScript = prefs[Keys.CUSTOM_USER_SCRIPT] ?: "",
+            deviceMode = DeviceMode.fromKey(prefs[Keys.DEVICE_MODE]),
+            syncPasscode = prefs[Keys.SYNC_PASSCODE] ?: "",
+            firebaseDbUrl = prefs[Keys.FIREBASE_DB_URL] ?: "",
+            deviceName = prefs[Keys.DEVICE_NAME] ?: "Cloud-01",
+            deviceId = prefs[Keys.DEVICE_ID] ?: "",
+            lastAppliedRemoteConfigMs = prefs[Keys.LAST_APPLIED_REMOTE_CONFIG_MS] ?: 0L
         )
     }
 
@@ -174,6 +241,7 @@ class AppPreferencesRepository(private val context: Context) {
                             placeId = obj.optString("placeId", ""),
                             vipLink = obj.optString("vipLink", ""),
                             savedCookie = obj.optString("savedCookie", ""),
+                            activeVaultEntryId = obj.optString("activeVaultEntryId", ""),
                             enabled = obj.optBoolean("enabled", true),
                             selectedForBatch = obj.optBoolean("selectedForBatch", false)
                         )
@@ -194,8 +262,56 @@ class AppPreferencesRepository(private val context: Context) {
                 put("placeId", acc.placeId)
                 put("vipLink", acc.vipLink)
                 put("savedCookie", acc.savedCookie)
+                put("activeVaultEntryId", acc.activeVaultEntryId)
                 put("enabled", acc.enabled)
                 put("selectedForBatch", acc.selectedForBatch)
+            }
+            arr.put(obj)
+        }
+        return arr.toString()
+    }
+
+    private fun parseVaultEntries(raw: String?): List<VaultAccountEntry> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id").trim()
+                    val cookie = obj.optString("cookie").trim()
+                    if (id.isEmpty() || cookie.isEmpty()) continue
+                    add(
+                        VaultAccountEntry(
+                            id = id,
+                            username = obj.optString("username", ""),
+                            password = obj.optString("password", ""),
+                            cookie = cookie,
+                            category = VaultCategory.fromKey(obj.optString("category")),
+                            assignedDevice = obj.optString("assignedDevice", ""),
+                            assignedPackage = obj.optString("assignedPackage", ""),
+                            placeId = obj.optString("placeId", ""),
+                            updatedAtMs = obj.optLong("updatedAtMs", 0L)
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun encodeVaultEntries(entries: List<VaultAccountEntry>): String {
+        val arr = JSONArray()
+        entries.forEach { entry ->
+            val obj = JSONObject().apply {
+                put("id", entry.id)
+                put("username", entry.username)
+                put("password", entry.password)
+                put("cookie", entry.cookie)
+                put("category", entry.category.key)
+                put("assignedDevice", entry.assignedDevice)
+                put("assignedPackage", entry.assignedPackage)
+                put("placeId", entry.placeId)
+                put("updatedAtMs", entry.updatedAtMs)
             }
             arr.put(obj)
         }

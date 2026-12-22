@@ -18,7 +18,15 @@ import com.example.data.AppPreferencesRepository
 import com.example.data.CheckMethod
 import com.example.data.CloneAccount
 import com.example.data.CloneStatus
+import com.example.data.DeviceMode
+import com.example.data.RemoteCommand
+import com.example.data.VaultAccountEntry
+import com.example.data.VaultCategory
 import com.example.data.WatchdogSettings
+import com.example.data.WorkerSlotState
+import com.example.data.WorkerStatusSnapshot
+import com.example.system.AutoexecInstaller
+import com.example.system.FirebaseVaultClient
 import com.example.system.RobloxLauncher
 import com.example.system.RootHelper
 import kotlinx.coroutines.CoroutineScope
@@ -107,6 +115,8 @@ class WatchdogForegroundService : Service() {
     private var watchdogJob: Job? = null
     private var overlayTickerJob: Job? = null
     private var launchAllJob: Job? = null
+    private var workerSyncJob: Job? = null
+    private val lastSyncedFarmingIds = mutableSetOf<String>()
 
     override fun onCreate() {
         super.onCreate()
@@ -127,6 +137,17 @@ class WatchdogForegroundService : Service() {
                         ?: return@launch
                     WatchdogRuntimeHub.recordHeartbeat(targetPkg, payload)
                     repository.updateKnownUsername(targetPkg, payload.username, payload.userId)
+                    val acc = enabled.firstOrNull { it.packageName == targetPkg }
+                    val settings = repository.settingsFlow.first()
+                    if (acc != null && acc.activeVaultEntryId.isNotBlank()) {
+                        syncVaultEntryCategory(
+                            entryId = acc.activeVaultEntryId,
+                            newCategory = VaultCategory.FARMING,
+                            settings = settings,
+                            assignedPackage = targetPkg,
+                            placeId = payload.placeId.ifBlank { acc.placeId }
+                        )
+                    }
                     pushOverlayRowsSnapshot()
                 }
             },
@@ -150,6 +171,7 @@ class WatchdogForegroundService : Service() {
                 ensureForegroundAndServer()
                 startWatchdogLoop()
                 startOverlayTicker()
+                startWorkerSyncLoop()
                 triggerLaunchAll()
             }
 
@@ -181,6 +203,7 @@ class WatchdogForegroundService : Service() {
                 ensureForegroundAndServer()
                 startWatchdogLoop()
                 startOverlayTicker()
+                startWorkerSyncLoop()
             }
         }
         return START_STICKY
@@ -268,6 +291,14 @@ class WatchdogForegroundService : Service() {
                     val ref = rt?.lastLaunchMs ?: 0L
                     if (ref > 0L) ((now - ref) / 1000L).coerceAtLeast(0L) else 0L
                 }
+                CloneStatus.KEY_REQUIRED -> {
+                    val ref = maxOf(rt?.lastLaunchMs ?: 0L, rt?.lastHeartbeatMs ?: 0L)
+                    if (ref > 0L) ((now - ref) / 1000L).coerceAtLeast(0L) else 0L
+                }
+                CloneStatus.NEED_VERIFY -> {
+                    val ref = maxOf(rt?.lastLaunchMs ?: 0L, rt?.lastHeartbeatMs ?: 0L)
+                    if (ref > 0L) ((now - ref) / 1000L).coerceAtLeast(0L) else 0L
+                }
                 CloneStatus.DISCONNECTED -> {
                     val lastSeen = maxOf(rt?.lastHeartbeatMs ?: 0L, rt?.lastLaunchMs ?: 0L)
                     if (lastSeen > 0L) ((now - lastSeen) / 1000L).coerceAtLeast(0L) else 0L
@@ -303,14 +334,30 @@ class WatchdogForegroundService : Service() {
                 val gridBounds = RootHelper.computeGridBounds(applicationContext, accounts.size)
 
                 var onlineCount = 0
+                var keyCount = 0
                 accounts.forEachIndexed { idx, account ->
                     val status = evaluateAccountStatus(account, settings, rooted)
-                    if (status == CloneStatus.IN_GAME) {
-                        onlineCount++
-                    } else if (status == CloneStatus.DISCONNECTED && WatchdogRuntimeHub.isWatchdogRunning.value) {
-                        if (account.placeId.isNotBlank() || account.vipLink.isNotBlank()) {
-                            // Don't interrupt while initial launchAll sequence is opening clones
-                            if (!WatchdogRuntimeHub.isLaunchingAll.value) {
+                    when (status) {
+                        CloneStatus.IN_GAME -> onlineCount++
+                        CloneStatus.KEY_REQUIRED -> {
+                            keyCount++
+                            // Never swap cookie or restart when Executor Key is awaited
+                        }
+                        CloneStatus.NEED_VERIFY -> {
+                            if (WatchdogRuntimeHub.isWatchdogRunning.value && !WatchdogRuntimeHub.isLaunchingAll.value) {
+                                handleNeedVerifyAndSwap(
+                                    account = account,
+                                    settings = settings,
+                                    freeformBounds = gridBounds.getOrNull(idx),
+                                    rooted = rooted
+                                )
+                            }
+                        }
+                        CloneStatus.DISCONNECTED -> {
+                            if (WatchdogRuntimeHub.isWatchdogRunning.value &&
+                                (account.placeId.isNotBlank() || account.vipLink.isNotBlank()) &&
+                                !WatchdogRuntimeHub.isLaunchingAll.value
+                            ) {
                                 WatchdogRuntimeHub.addLog(
                                     account.packageName,
                                     "หลุดจากเกม -> กำลัง Rejoin จอที่ ${idx + 1}/${accounts.size}"
@@ -325,6 +372,7 @@ class WatchdogForegroundService : Service() {
                                 delay(settings.launchDelaySec * 1000L)
                             }
                         }
+                        CloneStatus.WAITING -> Unit
                     }
                 }
 
@@ -347,6 +395,8 @@ class WatchdogForegroundService : Service() {
         overlayTickerJob = null
         launchAllJob?.cancel()
         launchAllJob = null
+        workerSyncJob?.cancel()
+        workerSyncJob = null
         WatchdogRuntimeHub.setLaunchingAll(false)
         overlayWindow.hide()
         WatchdogRuntimeHub.setOverlayShowing(false)
@@ -374,21 +424,53 @@ class WatchdogForegroundService : Service() {
             CheckMethod.HYBRID -> if (rooted) RootHelper.isProcessRunning(account.packageName) else hbFresh
         }
 
+        val launchedOver40s = lastLaunch > 0L && (now - lastLaunch) > 40_000L
+
         val resolvedStatus = when (settings.checkMethod) {
             CheckMethod.HEARTBEAT -> when {
                 hbFresh -> CloneStatus.IN_GAME
                 recentlyLaunched -> CloneStatus.WAITING
-                else -> CloneStatus.DISCONNECTED
+                else -> {
+                    if (rooted && RootHelper.isProcessRunning(account.packageName)) {
+                        val hasCookie = RootHelper.hasRobloSecurityCookie(applicationContext, account.packageName)
+                        if (hasCookie) CloneStatus.KEY_REQUIRED
+                        else if (launchedOver40s) CloneStatus.NEED_VERIFY
+                        else CloneStatus.WAITING
+                    } else {
+                        CloneStatus.DISCONNECTED
+                    }
+                }
             }
 
             CheckMethod.PROCESS -> when {
-                procRunning -> CloneStatus.IN_GAME
+                procRunning -> {
+                    if (!hbFresh && launchedOver40s && rooted) {
+                        val hasCookie = RootHelper.hasRobloSecurityCookie(applicationContext, account.packageName)
+                        if (hasCookie) CloneStatus.KEY_REQUIRED else CloneStatus.NEED_VERIFY
+                    } else {
+                        CloneStatus.IN_GAME
+                    }
+                }
                 recentlyLaunched -> CloneStatus.WAITING
                 else -> CloneStatus.DISCONNECTED
             }
 
             CheckMethod.HYBRID -> when {
+                // Case 1: Heartbeat fresh (and process alive if rooted)
                 hbFresh && procRunning -> CloneStatus.IN_GAME
+                // Case 2 & 3: Process alive via pidof, but NO heartbeat past timeout
+                procRunning && !recentlyLaunched -> {
+                    if (rooted) {
+                        val hasCookie = RootHelper.hasRobloSecurityCookie(applicationContext, account.packageName)
+                        when {
+                            hasCookie -> CloneStatus.KEY_REQUIRED
+                            launchedOver40s -> CloneStatus.NEED_VERIFY
+                            else -> CloneStatus.WAITING
+                        }
+                    } else {
+                        CloneStatus.WAITING
+                    }
+                }
                 procRunning || recentlyLaunched -> CloneStatus.WAITING
                 else -> CloneStatus.DISCONNECTED
             }
@@ -396,6 +478,344 @@ class WatchdogForegroundService : Service() {
 
         WatchdogRuntimeHub.updateRuntimeState(account.packageName, resolvedStatus, procRunning)
         return resolvedStatus
+    }
+
+    private suspend fun handleNeedVerifyAndSwap(
+        account: CloneAccount,
+        settings: WatchdogSettings,
+        freeformBounds: Rect?,
+        rooted: Boolean
+    ) {
+        if (!rooted) return
+        val pkg = account.packageName
+        val oldEntryId = account.activeVaultEntryId
+
+        if (oldEntryId.isNotBlank()) {
+            WatchdogRuntimeHub.addLog(
+                pkg,
+                "ตรวจพบหลุดล็อกอิน/ติดยืนยันตัวตน -> ย้ายเข้าช่องติดยืนยันตัวตน",
+                isError = true
+            )
+            syncVaultEntryCategory(
+                entryId = oldEntryId,
+                newCategory = VaultCategory.NEED_VERIFY,
+                settings = settings,
+                assignedPackage = "",
+                clearAssignedDevice = true
+            )
+        } else {
+            WatchdogRuntimeHub.addLog(pkg, "คุกกี้หาย/ติดยืนยันตัวตน (ไม่มี Vault ID ผูกอยู่)", isError = true)
+        }
+
+        // Pull next READY entry (sync from Firebase first when configured)
+        val availableEntries = if (settings.isSyncConfigured) {
+            FirebaseVaultClient.fetchAllAccounts(settings.firebaseDbUrl, settings.syncPasscode)
+                .getOrNull()
+                ?.also {
+                    repository.replaceVaultEntries(it)
+                    WatchdogRuntimeHub.setVaultEntries(it)
+                }
+                ?: repository.vaultEntriesFlow.first()
+        } else {
+            repository.vaultEntriesFlow.first()
+        }
+
+        val nextReady = availableEntries.firstOrNull { it.category == VaultCategory.READY }
+        if (nextReady == null) {
+            repository.updateActiveVaultBinding(pkg, "", "")
+            WatchdogRuntimeHub.addLog(pkg, "ไม่มีคุกกี้ในช่องพร้อมใช้งานสำหรับสลับอัตโนมัติ", isError = true)
+            return
+        }
+
+        val injectRes = RootHelper.injectRobloSecurityCookie(applicationContext, pkg, nextReady.cookie)
+        if (!injectRes.success) {
+            WatchdogRuntimeHub.addLog(pkg, "สลับคุกกี้ไม่สำเร็จ: ${injectRes.message}", isError = true)
+            return
+        }
+
+        val updatedAcc = account.copy(activeVaultEntryId = nextReady.id, savedCookie = nextReady.cookie)
+        repository.updateActiveVaultBinding(pkg, nextReady.id, nextReady.cookie)
+        syncVaultEntryCategory(
+            entryId = nextReady.id,
+            newCategory = VaultCategory.FARMING,
+            settings = settings,
+            assignedPackage = pkg,
+            placeId = updatedAcc.placeId
+        )
+        WatchdogRuntimeHub.addLog(pkg, "สลับคุกกี้ ${nextReady.displayName()} สำเร็จ -> เปิดเข้าเกมใหม่")
+        launchCloneSafe(
+            account = updatedAcc,
+            isAutoRejoin = true,
+            settings = settings,
+            freeformBounds = freeformBounds,
+            rooted = true
+        )
+    }
+
+    private fun startWorkerSyncLoop() {
+        if (workerSyncJob?.isActive == true) return
+        workerSyncJob = serviceScope.launch {
+            while (isActive) {
+                val settings = repository.settingsFlow.first()
+                if (settings.deviceMode == DeviceMode.WORKER && settings.isSyncConfigured) {
+                    runWorkerSyncTick(settings)
+                }
+                delay(10_000L)
+            }
+        }
+    }
+
+    private suspend fun runWorkerSyncTick(settings: WatchdogSettings) {
+        val deviceId = repository.ensureDeviceId()
+        val deviceName = settings.deviceName.ifBlank { "Cloud-01" }
+        val rooted = WatchdogRuntimeHub.isRooted.value ?: RootHelper.isRooted().also {
+            WatchdogRuntimeHub.setRooted(it)
+        }
+
+        // 0. Pull & apply Remote Cloud Config pushed by Master Phone
+        FirebaseVaultClient.fetchRemoteConfig(settings.firebaseDbUrl, settings.syncPasscode)
+            .getOrNull()
+            ?.let { remoteCfg ->
+                if (remoteCfg.updatedAtMs > settings.lastAppliedRemoteConfigMs) {
+                    val scriptChanged = remoteCfg.customUserScript != settings.customUserScript
+                    val optChanged = remoteCfg.autoLowGraphics != settings.autoLowGraphics ||
+                        remoteCfg.autoMuteAudio != settings.autoMuteAudio
+                    repository.updateSettings { current ->
+                        current.copy(
+                            checkIntervalSec = remoteCfg.checkIntervalSec.coerceIn(3, 120),
+                            disconnectTimeoutSec = remoteCfg.disconnectTimeoutSec.coerceIn(10, 300),
+                            launchDelaySec = remoteCfg.launchDelaySec.coerceIn(1, 60),
+                            autoTileWindows = remoteCfg.autoTileWindows,
+                            autoLowGraphics = remoteCfg.autoLowGraphics,
+                            autoMuteAudio = remoteCfg.autoMuteAudio,
+                            customUserScript = remoteCfg.customUserScript,
+                            lastAppliedRemoteConfigMs = remoteCfg.updatedAtMs
+                        )
+                    }
+                    if (scriptChanged || optChanged) {
+                        AutoexecInstaller.installToAllTargets(
+                            context = applicationContext,
+                            customPaths = settings.customAutoexecPaths,
+                            safTreeUris = settings.safTreeUris,
+                            autoLowGraphics = remoteCfg.autoLowGraphics,
+                            autoMuteAudio = remoteCfg.autoMuteAudio,
+                            customUserScript = remoteCfg.customUserScript
+                        )
+                    }
+                    WatchdogRuntimeHub.addLog(
+                        "CONFIG",
+                        "รับการตั้งค่าและสคริปต์ล่าสุดจากเครื่องหลัก (Master) แล้ว"
+                    )
+                }
+            }
+
+        // 1. Fetch & execute pending remote commands from Master
+        val commands = FirebaseVaultClient.fetchCommandsForDevice(
+            baseUrl = settings.firebaseDbUrl,
+            passcode = settings.syncPasscode,
+            deviceId = deviceId,
+            deviceName = deviceName
+        ).getOrElse {
+            WatchdogRuntimeHub.setSyncStatusText("ซิงก์ Firebase ขัดข้อง: ${it.message}")
+            return
+        }
+
+        for (cmd in commands) {
+            when (cmd.action) {
+                RemoteCommand.ACTION_DEPLOY_ENTRY -> executeDeployCommand(cmd, settings, deviceName, rooted)
+                RemoteCommand.ACTION_REMOTE_LOGOUT -> executeRemoteLogoutCommand(cmd, settings)
+            }
+            FirebaseVaultClient.deleteCommand(settings.firebaseDbUrl, settings.syncPasscode, cmd.id)
+        }
+
+        // 2. Push Worker slot status snapshot every 10 seconds
+        val enabledAccounts = repository.accountsFlow.first().filter { it.enabled }
+        val runtimeMap = WatchdogRuntimeHub.runtimeStates.value
+        val slotStates = enabledAccounts.map { acc ->
+            val rt = runtimeMap[acc.packageName]
+            val status = rt?.status ?: CloneStatus.DISCONNECTED
+            WorkerSlotState(
+                packageName = acc.packageName,
+                status = status.name,
+                username = rt?.onlineUsername?.ifBlank { null } ?: acc.robloxUsername,
+                entryId = acc.activeVaultEntryId,
+                placeId = rt?.activePlaceId?.ifBlank { null } ?: acc.placeId,
+                lastSeenMs = maxOf(rt?.lastHeartbeatMs ?: 0L, rt?.lastLaunchMs ?: 0L)
+            )
+        }
+        val activeSlots = slotStates.count {
+            it.status == CloneStatus.IN_GAME.name ||
+                it.status == CloneStatus.WAITING.name ||
+                it.status == CloneStatus.KEY_REQUIRED.name
+        }
+        val freeSlots = (enabledAccounts.size - activeSlots).coerceAtLeast(0)
+
+        val snapshot = WorkerStatusSnapshot(
+            deviceId = deviceId,
+            deviceName = deviceName,
+            totalSlots = enabledAccounts.size,
+            activeSlots = activeSlots,
+            freeSlots = freeSlots,
+            updatedAtMs = System.currentTimeMillis(),
+            slotStatuses = slotStates
+        )
+
+        FirebaseVaultClient.pushWorkerStatus(
+            baseUrl = settings.firebaseDbUrl,
+            passcode = settings.syncPasscode,
+            snapshot = snapshot
+        ).onSuccess {
+            WatchdogRuntimeHub.setSyncStatusText("ซิงก์สำเร็จ ($deviceName • ว่าง $freeSlots/${enabledAccounts.size})")
+        }.onFailure { err ->
+            WatchdogRuntimeHub.setSyncStatusText("อัปเดตสถานะไม่สำเร็จ: ${err.message}")
+        }
+    }
+
+    private suspend fun executeDeployCommand(
+        cmd: RemoteCommand,
+        settings: WatchdogSettings,
+        deviceName: String,
+        rooted: Boolean
+    ) {
+        if (!rooted) {
+            WatchdogRuntimeHub.addLog("REMOTE", "คำสั่ง Deploy ล้มเหลว: เครื่องนี้ไม่มี Root (su)", isError = true)
+            return
+        }
+        val enabled = repository.accountsFlow.first().filter { it.enabled }
+        if (enabled.isEmpty()) {
+            WatchdogRuntimeHub.addLog("REMOTE", "ไม่มีจอโคลนที่เปิดใช้งานสำหรับรับ Deploy", isError = true)
+            return
+        }
+        val runtimeMap = WatchdogRuntimeHub.runtimeStates.value
+        val targetAcc = if (cmd.targetPackage.isNotBlank()) {
+            enabled.firstOrNull { it.packageName == cmd.targetPackage }
+        } else {
+            enabled.firstOrNull { acc ->
+                val st = runtimeMap[acc.packageName]?.status ?: CloneStatus.DISCONNECTED
+                acc.activeVaultEntryId.isBlank() && st != CloneStatus.IN_GAME && st != CloneStatus.KEY_REQUIRED
+            } ?: enabled.firstOrNull { acc ->
+                val st = runtimeMap[acc.packageName]?.status ?: CloneStatus.DISCONNECTED
+                st == CloneStatus.DISCONNECTED || st == CloneStatus.NEED_VERIFY
+            }
+        }
+        if (targetAcc == null) {
+            WatchdogRuntimeHub.addLog("REMOTE", "ไม่มีจอว่างสำหรับ Deploy (${cmd.entryId})", isError = true)
+            return
+        }
+
+        val remoteEntries = FirebaseVaultClient.fetchAllAccounts(settings.firebaseDbUrl, settings.syncPasscode)
+            .getOrNull()
+            ?.also {
+                repository.replaceVaultEntries(it)
+                WatchdogRuntimeHub.setVaultEntries(it)
+            }
+            ?: repository.vaultEntriesFlow.first()
+
+        val entry = remoteEntries.firstOrNull { it.id == cmd.entryId }
+        if (entry == null) {
+            WatchdogRuntimeHub.addLog("REMOTE", "ไม่พบคุกกี้ที่สั่ง Deploy (${cmd.entryId})", isError = true)
+            return
+        }
+
+        val injectRes = RootHelper.injectRobloSecurityCookie(applicationContext, targetAcc.packageName, entry.cookie)
+        if (!injectRes.success) {
+            WatchdogRuntimeHub.addLog("REMOTE", "Inject ล้มเหลว: ${injectRes.message}", isError = true)
+            return
+        }
+
+        val effectivePlaceId = cmd.placeId.ifBlank { targetAcc.placeId }
+        val effectiveVip = cmd.vipLink.ifBlank { targetAcc.vipLink }
+        val updatedAcc = targetAcc.copy(
+            activeVaultEntryId = entry.id,
+            savedCookie = entry.cookie,
+            placeId = effectivePlaceId,
+            vipLink = effectiveVip
+        )
+        repository.updateActiveVaultBinding(targetAcc.packageName, entry.id, entry.cookie)
+        syncVaultEntryCategory(
+            entryId = entry.id,
+            newCategory = VaultCategory.FARMING,
+            settings = settings,
+            assignedDevice = deviceName,
+            assignedPackage = targetAcc.packageName,
+            placeId = effectivePlaceId
+        )
+
+        val idx = enabled.indexOfFirst { it.packageName == targetAcc.packageName }.coerceAtLeast(0)
+        val bounds = RootHelper.computeGridBounds(applicationContext, enabled.size).getOrNull(idx)
+        WatchdogRuntimeHub.addLog("REMOTE", "Deploy ${entry.displayName()} -> ${targetAcc.displayLabel}")
+        launchCloneSafe(
+            account = updatedAcc,
+            isAutoRejoin = false,
+            settings = settings,
+            freeformBounds = bounds,
+            rooted = true
+        )
+    }
+
+    private suspend fun executeRemoteLogoutCommand(cmd: RemoteCommand, settings: WatchdogSettings) {
+        val accounts = repository.accountsFlow.first()
+        val targetAcc = when {
+            cmd.targetPackage.isNotBlank() -> accounts.firstOrNull { it.packageName == cmd.targetPackage }
+            cmd.entryId.isNotBlank() -> accounts.firstOrNull { it.activeVaultEntryId == cmd.entryId }
+            else -> null
+        } ?: return
+
+        val entryIdToRelease = cmd.entryId.ifBlank { targetAcc.activeVaultEntryId }
+        RootHelper.forceStopAndClearCookie(applicationContext, targetAcc.packageName)
+        repository.updateActiveVaultBinding(targetAcc.packageName, "", "")
+        WatchdogRuntimeHub.clearRuntimeAfterLogout(targetAcc.packageName)
+        if (entryIdToRelease.isNotBlank()) {
+            syncVaultEntryCategory(
+                entryId = entryIdToRelease,
+                newCategory = VaultCategory.READY,
+                settings = settings,
+                assignedPackage = "",
+                clearAssignedDevice = true
+            )
+            lastSyncedFarmingIds.remove(entryIdToRelease)
+        }
+        WatchdogRuntimeHub.addLog("REMOTE", "สั่งล็อกเอาต์ ${targetAcc.displayLabel} และคืนจอว่างแล้ว")
+        pushOverlayRowsSnapshot()
+    }
+
+    private suspend fun syncVaultEntryCategory(
+        entryId: String,
+        newCategory: VaultCategory,
+        settings: WatchdogSettings,
+        assignedDevice: String = settings.deviceName.ifBlank { "Cloud-01" },
+        assignedPackage: String = "",
+        placeId: String = "",
+        clearAssignedDevice: Boolean = false
+    ) {
+        if (newCategory == VaultCategory.FARMING && lastSyncedFarmingIds.contains(entryId)) return
+        val now = System.currentTimeMillis()
+        var updatedEntry: VaultAccountEntry? = null
+        repository.updateVaultEntries { list ->
+            list.map { item ->
+                if (item.id == entryId) {
+                    val next = item.copy(
+                        category = newCategory,
+                        assignedDevice = if (clearAssignedDevice) "" else assignedDevice,
+                        assignedPackage = assignedPackage,
+                        placeId = placeId.ifBlank { item.placeId },
+                        updatedAtMs = now
+                    )
+                    updatedEntry = next
+                    next
+                } else item
+            }
+        }
+        val currentList = repository.vaultEntriesFlow.first()
+        WatchdogRuntimeHub.setVaultEntries(currentList)
+        val entryToPush = updatedEntry
+        if (entryToPush != null && settings.isSyncConfigured) {
+            FirebaseVaultClient.upsertAccount(settings.firebaseDbUrl, settings.syncPasscode, entryToPush)
+                .onSuccess {
+                    if (newCategory == VaultCategory.FARMING) lastSyncedFarmingIds.add(entryId)
+                    else lastSyncedFarmingIds.remove(entryId)
+                }
+        }
     }
 
     /**

@@ -31,6 +31,7 @@ import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FolderSpecial
 import androidx.compose.material.icons.rounded.RadioButtonChecked
@@ -76,6 +77,7 @@ import com.example.R
 import com.example.data.AutoexecFolderInfo
 import com.example.data.CheckMethod
 import com.example.data.CloneAccount
+import com.example.data.DeviceMode
 import com.example.data.WatchdogSettings
 import com.example.system.AutoexecInstaller
 import com.example.ui.components.CaramelPillButton
@@ -127,6 +129,10 @@ fun SettingsScreen(
     onRefreshFolders: () -> Unit,
     onInstallAutoexec: () -> Unit,
     onCopyLuaScript: () -> Unit,
+    onDeviceModeChange: (DeviceMode) -> Unit,
+    onSaveSyncConfig: (String, String, String) -> Unit,
+    onTestFirebaseConnection: (String, String) -> Unit,
+    modeSwitcher: @Composable () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showAddPathDialog by remember { mutableStateOf(false) }
@@ -144,7 +150,8 @@ fun SettingsScreen(
     Column(modifier = modifier.fillMaxSize()) {
         MeltingChocolateDripHeader(
             title = "ตั้งค่า & Autoexec",
-            subtitle = "เลขแมพ • สคริปต์ของคุณ • เวลาตรวจสอบ"
+            subtitle = "Cloud Worker • เลขแมพ & สคริปต์",
+            trailing = modeSwitcher
         )
 
         Box(
@@ -163,6 +170,17 @@ fun SettingsScreen(
                 ),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+
+            // Section 0: Device Mode (Master / Cloud Worker) & Personal Sync Passcode
+            item(key = "section_device_mode") {
+                DeviceModeAndSyncCard(
+                    settings = settings,
+                    isBusy = isBusy,
+                    onDeviceModeChange = onDeviceModeChange,
+                    onSaveSyncConfig = onSaveSyncConfig,
+                    onTestConnection = onTestFirebaseConnection
+                )
+            }
 
             // Section 1: Map / Place ID & VIP Server Setup (Top #1)
             item(key = "section_map_target") {
@@ -634,6 +652,122 @@ fun SettingsScreen(
             onDismiss = { showLuaPreviewDialog = false },
             onCopy = onCopyLuaScript
         )
+    }
+}
+
+@Composable
+private fun DeviceModeAndSyncCard(
+    settings: WatchdogSettings,
+    isBusy: Boolean,
+    onDeviceModeChange: (DeviceMode) -> Unit,
+    onSaveSyncConfig: (String, String, String) -> Unit,
+    onTestConnection: (String, String) -> Unit
+) {
+    var passcodeDraft by remember(settings.syncPasscode) { mutableStateOf(settings.syncPasscode) }
+    var firebaseUrlDraft by remember(settings.firebaseDbUrl) { mutableStateOf(settings.firebaseDbUrl) }
+    var deviceNameDraft by remember(settings.deviceName) { mutableStateOf(settings.deviceName) }
+    val hasChanges = passcodeDraft != settings.syncPasscode ||
+        firebaseUrlDraft != settings.firebaseDbUrl ||
+        deviceNameDraft != settings.deviceName
+
+    SectionCard(
+        icon = Icons.Rounded.CloudSync,
+        title = "โหมดการทำงานของเครื่องนี้ & ซิงก์คลาวด์",
+        accent = CaramelLight
+    ) {
+        Text(
+            text = "บันทึกถาวรในเครื่อง เปิดแอปใหม่ไม่ต้องตั้งค่าซ้ำ ข้อมูลซิงก์ภายใต้ /vault/{passcode}/",
+            style = MaterialTheme.typography.bodySmall,
+            color = TextMuted
+        )
+
+        // Master / Worker toggle options
+        DeviceMode.entries.forEach { mode ->
+            val selected = settings.deviceMode == mode
+            CheckMethodOptionRow(
+                selected = selected,
+                title = mode.displayLabel,
+                subtitle = if (mode == DeviceMode.MASTER) {
+                    "ดูจอว่างคลาวด์ทั้งหมด สั่ง Deploy คุกกี้ และสั่งล็อกเอาต์จากระยะไกล"
+                } else {
+                    "ใช้สิทธิ์ Root (su) เต็มระบบ • แยกสถานะติดคีย์/ติดยืนยัน • ซิงก์จอทุก 10 วิ"
+                },
+                tag = "device_mode_${mode.storageKey}",
+                onClick = { onDeviceModeChange(mode) }
+            )
+        }
+
+        OutlinedTextField(
+            value = passcodeDraft,
+            onValueChange = { passcodeDraft = it },
+            singleLine = true,
+            label = { Text("รหัสห้องซิงก์ส่วนตัว (Personal Sync Passcode)") },
+            placeholder = { Text("เช่น myfarm_2026") },
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("sync_passcode_input")
+        )
+
+        OutlinedTextField(
+            value = firebaseUrlDraft,
+            onValueChange = { firebaseUrlDraft = it },
+            singleLine = true,
+            label = { Text("Firebase Realtime Database URL") },
+            placeholder = { Text("https://your-project-default-rtdb.firebaseio.com") },
+            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("firebase_url_input")
+        )
+
+        OutlinedTextField(
+            value = deviceNameDraft,
+            onValueChange = { deviceNameDraft = it },
+            singleLine = true,
+            label = { Text("ชื่อเครื่อง (Device Name)") },
+            placeholder = { Text("เช่น Cloud-01 หรือ Master-01") },
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("device_name_input")
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            CaramelPillButton(
+                text = if (hasChanges) "บันทึกการตั้งค่า" else "บันทึกแล้ว",
+                icon = Icons.Rounded.Save,
+                enabled = hasChanges,
+                onClick = {
+                    onSaveSyncConfig(passcodeDraft, firebaseUrlDraft, deviceNameDraft)
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("save_sync_config_button")
+            )
+            OutlinedButton(
+                onClick = {
+                    onSaveSyncConfig(passcodeDraft, firebaseUrlDraft, deviceNameDraft)
+                    onTestConnection(firebaseUrlDraft, passcodeDraft)
+                },
+                enabled = !isBusy,
+                shape = RoundedCornerShape(50),
+                border = BorderStroke(1.dp, CyanSecondary.copy(alpha = 0.6f)),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("test_firebase_button")
+            ) {
+                Text(
+                    text = "ทดสอบเชื่อมต่อ",
+                    color = CyanSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
     }
 }
 

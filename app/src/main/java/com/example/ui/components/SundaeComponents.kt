@@ -419,3 +419,74 @@ fun FloatingSundaeNavBar(
         }
     }
 }
+
+/**
+ * Compact capsule switcher placed at the top-right corner of every screen header
+ * for instant, persistent toggling between Master Phone and Cloud Worker modes.
+ */
+@Composable
+fun TopRightModeSwitcherPill(
+    isMasterMode: Boolean,
+    onSelectMode: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .height(48.dp)
+            .shadow(4.dp, RoundedCornerShape(50))
+            .testTag("top_mode_switcher_pill"),
+        shape = RoundedCornerShape(50),
+        color = BgObsidian.copy(alpha = 0.85f),
+        border = BorderStroke(1.dp, WaffleBorder.copy(alpha = 0.55f))
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            ModePillSegment(
+                label = "📱 Master",
+                selected = isMasterMode,
+                onClick = { if (!isMasterMode) onSelectMode(true) },
+                tag = "top_mode_master_btn"
+            )
+            ModePillSegment(
+                label = "☁️ Cloud",
+                selected = !isMasterMode,
+                onClick = { if (isMasterMode) onSelectMode(false) },
+                tag = "top_mode_worker_btn"
+            )
+        }
+    }
+}
+
+@Composable
+private fun ModePillSegment(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    tag: String
+) {
+    Box(
+        modifier = Modifier
+            .height(40.dp)
+            .clip(RoundedCornerShape(50))
+            .background(
+                if (selected) Brush.horizontalGradient(listOf(CaramelLight, CaramelDeep))
+                else Brush.horizontalGradient(listOf(Color.Transparent, Color.Transparent))
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp)
+            .testTag(tag),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+            ),
+            color = if (selected) OnAccentDark else TextSecondary,
+            maxLines = 1
+        )
+    }
+}

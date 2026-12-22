@@ -226,6 +226,8 @@ class FloatingStatusOverlay(
                 val dotColorHex = when (row.status) {
                     CloneStatus.IN_GAME -> "#4ADE80"      // Mint chip green
                     CloneStatus.WAITING -> "#FACC15"      // Vanilla yellow
+                    CloneStatus.KEY_REQUIRED -> "#FACC15" // Vanilla yellow (awaiting executor key)
+                    CloneStatus.NEED_VERIFY -> "#FB7185"  // Strawberry pink (verify/logout)
                     CloneStatus.DISCONNECTED -> "#FB7185" // Strawberry red-pink
                 }
                 val dotColor = Color.parseColor(dotColorHex)
@@ -241,8 +243,11 @@ class FloatingStatusOverlay(
                     }
                 }
 
-                // Gentle blinking pulse on green online dots
-                if (row.status == CloneStatus.IN_GAME || row.status == CloneStatus.WAITING) {
+                // Gentle blinking pulse on green online / yellow waiting & key dots
+                if (row.status == CloneStatus.IN_GAME ||
+                    row.status == CloneStatus.WAITING ||
+                    row.status == CloneStatus.KEY_REQUIRED
+                ) {
                     val anim = ObjectAnimator.ofFloat(dotView, "alpha", 1f, 0.3f).apply {
                         duration = 900L
                         repeatMode = ValueAnimator.REVERSE
@@ -271,6 +276,8 @@ class FloatingStatusOverlay(
                 val statusText = when (row.status) {
                     CloneStatus.IN_GAME -> "${row.elapsedSec}s"
                     CloneStatus.WAITING -> "open ${row.elapsedSec}s"
+                    CloneStatus.KEY_REQUIRED -> "key ${row.elapsedSec}s"
+                    CloneStatus.NEED_VERIFY -> "verify ${row.elapsedSec}s"
                     CloneStatus.DISCONNECTED -> "offline ${row.elapsedSec}s"
                 }
 

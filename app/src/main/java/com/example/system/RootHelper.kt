@@ -478,6 +478,85 @@ object RootHelper {
         }
     }
 
+    /**
+     * Fast Root check confirming whether a non-empty .ROBLOSECURITY cookie still exists
+     * in the clone's WebView Cookies SQLite DB. Used to distinguish Executor Key prompts
+     * (cookie intact) from session-logout / verification walls (cookie missing/cleared).
+     */
+    suspend fun hasRobloSecurityCookie(
+        context: Context,
+        packageName: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        !extractRobloSecurityCookie(context, packageName).isNullOrBlank()
+    }
+
+    /**
+     * Stops the clone package via `am force-stop`, removes `.ROBLOSECURITY` rows from its
+     * Cookies SQLite database using parameterized SQLite deletion, restores ownership/permissions,
+     * and cleans up all temporary files.
+     */
+    suspend fun forceStopAndClearCookie(
+        context: Context,
+        packageName: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!isValidPackageName(packageName)) return@withContext false
+        if (!isRooted()) return@withContext false
+
+        val stagedFile = File(context.cacheDir, "cookie_clear_${System.nanoTime()}.db")
+        try {
+            runSuCommand("am force-stop ${shQuote(packageName)}", timeoutSec = 6L)
+
+            val targetDbPath = findExistingCookieDb(packageName) ?: return@withContext true
+            val qTarget = shQuote(targetDbPath)
+            val qStaged = shQuote(stagedFile.absolutePath)
+            val appUid = android.os.Process.myUid()
+
+            val pullCmd = """
+                cp -f $qTarget $qStaged &&
+                ( [ -f ${qTarget}-wal ] && cp -f ${qTarget}-wal ${qStaged}-wal || true ) &&
+                ( [ -f ${qTarget}-shm ] && cp -f ${qTarget}-shm ${qStaged}-shm || true ) &&
+                chown $appUid:$appUid $qStaged ${qStaged}-wal ${qStaged}-shm 2>/dev/null || true &&
+                chmod 600 $qStaged ${qStaged}-wal ${qStaged}-shm 2>/dev/null || true
+            """.trimIndent()
+            if (runSuCommand(pullCmd, timeoutSec = 8L).exitCode != 0 || !stagedFile.exists()) {
+                return@withContext false
+            }
+
+            SQLiteDatabase.openDatabase(stagedFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { sqlite ->
+                val cols = getTableColumns(sqlite, "cookies")
+                if (cols.isNotEmpty()) {
+                    sqlite.beginTransaction()
+                    try {
+                        sqlite.delete(
+                            "cookies",
+                            "name = ? AND (host_key LIKE ? OR host_key = ?)",
+                            arrayOf(".ROBLOSECURITY", "%.roblox.com", "roblox.com")
+                        )
+                        sqlite.setTransactionSuccessful()
+                    } finally {
+                        sqlite.endTransaction()
+                    }
+                }
+            }
+
+            val qTmp = shQuote(TEMP_DB_PATH)
+            val pushCmd = """
+                OWNER=${'$'}(stat -c '%u:%g' /data/data/${shQuote(packageName)} 2>/dev/null || echo '0:0') &&
+                cp -f $qStaged $qTmp &&
+                cp -f $qTmp $qTarget &&
+                rm -f ${qTarget}-wal ${qTarget}-shm &&
+                chown ${'$'}OWNER $qTarget &&
+                chmod 660 $qTarget &&
+                restorecon $qTarget 2>/dev/null || true
+            """.trimIndent()
+            runSuCommand(pushCmd, timeoutSec = 10L).exitCode == 0
+        } catch (_: Exception) {
+            false
+        } finally {
+            cleanupTempCookies(stagedFile)
+        }
+    }
+
     private fun findExistingCookieDb(packageName: String): String? {
         for (path in cookieDbCandidates(packageName)) {
             val res = runSuCommand("[ -f ${shQuote(path)} ] && echo FOUND || echo NO", timeoutSec = 4L)

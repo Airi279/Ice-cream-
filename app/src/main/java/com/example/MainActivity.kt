@@ -22,26 +22,30 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.ManageAccounts
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.ManageAccounts
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -69,12 +73,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.DeviceMode
 import com.example.system.AutoexecInstaller
 import com.example.ui.MainViewModel
 import com.example.ui.components.CaramelPillButton
 import com.example.ui.components.FloatingSundaeNavBar
 import com.example.ui.components.SundaeNavItem
+import com.example.ui.components.TopRightModeSwitcherPill
 import com.example.ui.screens.AccountsScreen
+import com.example.ui.screens.MasterDashboardScreen
+import com.example.ui.screens.MasterSettingsScreen
+import com.example.ui.screens.MasterVaultScreen
 import com.example.ui.screens.RejoinMonitorScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.AmberContainer
@@ -88,10 +97,16 @@ import com.example.ui.theme.SurfaceSlateHigh
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 
-private enum class AppTab(val labelRes: Int) {
+private enum class WorkerTab(val labelRes: Int) {
     REJOIN(R.string.tab_rejoin),
     SETTINGS(R.string.tab_settings),
     ACCOUNTS(R.string.tab_accounts)
+}
+
+private enum class MasterTab(val label: String) {
+    DASHBOARD("ภาพรวมคลาวด์"),
+    VAULT("คลังคุกกี้"),
+    SETTINGS("ตั้งค่ารีโมต")
 }
 
 class MainActivity : ComponentActivity() {
@@ -110,18 +125,24 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        viewModel.refreshPermissionStates()
+        if (viewModel.settings.value.deviceMode == DeviceMode.WORKER) {
+            viewModel.refreshPermissionStates()
+        }
     }
 }
 
 @Composable
 private fun IceCreamRootApp(viewModel: MainViewModel) {
     val context = LocalContext.current
-    var currentTab by rememberSaveable { mutableStateOf(AppTab.REJOIN) }
+    var workerTab by rememberSaveable { mutableStateOf(WorkerTab.REJOIN) }
+    var masterTab by rememberSaveable { mutableStateOf(MasterTab.DASHBOARD) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val accounts by viewModel.accounts.collectAsStateWithLifecycle()
+    val vaultEntries by viewModel.vaultEntries.collectAsStateWithLifecycle()
+    val workerSnapshots by viewModel.workerSnapshots.collectAsStateWithLifecycle()
+    val syncStatusText by viewModel.syncStatusText.collectAsStateWithLifecycle()
     val isWatchdogRunning by viewModel.isWatchdogRunning.collectAsStateWithLifecycle()
     val isServerRunning by viewModel.isServerRunning.collectAsStateWithLifecycle()
     val isRooted by viewModel.isRooted.collectAsStateWithLifecycle()
@@ -138,7 +159,17 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
     val hasNotificationPermission by viewModel.hasNotificationPermission.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
 
+    val isMasterMode = settings.deviceMode == DeviceMode.MASTER
     var permissionDialogDismissed by rememberSaveable { mutableStateOf(false) }
+
+    val modeSwitcherPill: @Composable () -> Unit = {
+        TopRightModeSwitcherPill(
+            isMasterMode = isMasterMode,
+            onSelectMode = { selectMaster ->
+                viewModel.updateDeviceMode(if (selectMaster) DeviceMode.MASTER else DeviceMode.WORKER)
+            }
+        )
+    }
 
     val runStartAndMinimize: () -> Unit = {
         val started = viewModel.startAndLaunchAll()
@@ -192,8 +223,8 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
         }
     }
 
-    BackHandler(enabled = currentTab != AppTab.REJOIN) {
-        currentTab = AppTab.REJOIN
+    BackHandler(enabled = if (isMasterMode) masterTab != MasterTab.DASHBOARD else workerTab != WorkerTab.REJOIN) {
+        if (isMasterMode) masterTab = MasterTab.DASHBOARD else workerTab = WorkerTab.REJOIN
     }
 
     val handleToggleWatchdog: () -> Unit = {
@@ -214,7 +245,28 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
         }
     }
 
-    val navItems = listOf(
+    val masterNavItems = listOf(
+        SundaeNavItem(
+            label = MasterTab.DASHBOARD.label,
+            selectedIcon = Icons.Rounded.Cloud,
+            unselectedIcon = Icons.Outlined.Cloud,
+            tag = "nav_master_dashboard"
+        ),
+        SundaeNavItem(
+            label = MasterTab.VAULT.label,
+            selectedIcon = Icons.Rounded.Inventory2,
+            unselectedIcon = Icons.Outlined.Inventory2,
+            tag = "nav_master_vault"
+        ),
+        SundaeNavItem(
+            label = MasterTab.SETTINGS.label,
+            selectedIcon = Icons.Rounded.Tune,
+            unselectedIcon = Icons.Outlined.Tune,
+            tag = "nav_master_settings"
+        )
+    )
+
+    val workerNavItems = listOf(
         SundaeNavItem(
             label = stringResource(R.string.tab_rejoin),
             selectedIcon = Icons.Rounded.Refresh,
@@ -250,88 +302,163 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
             )
     ) {
         Crossfade(
-            targetState = currentTab,
-            label = "main_tab_crossfade",
+            targetState = isMasterMode,
+            label = "device_mode_crossfade",
             modifier = Modifier.fillMaxSize()
-        ) { tab ->
-            when (tab) {
-                AppTab.REJOIN -> RejoinMonitorScreen(
-                    accounts = accounts,
-                    runtimeStates = runtimeStates,
-                    settings = settings,
-                    isWatchdogRunning = isWatchdogRunning,
-                    isServerRunning = isServerRunning,
-                    isRooted = isRooted,
-                    isLaunchingAll = isLaunchingAll,
-                    activeCheckLabel = activeCheckLabel,
-                    activeCheckTimeMs = activeCheckTimeMs,
-                    isOverlayShowing = isOverlayShowing,
-                    logs = logs,
-                    nowMs = nowMs,
-                    onToggleWatchdog = handleToggleWatchdog,
-                    onRejoinSingle = viewModel::rejoinSingle,
-                    onRefreshRoot = viewModel::refreshRootStatus,
-                    onClearLogs = viewModel::clearLogs,
-                    onGoToAccounts = { currentTab = AppTab.ACCOUNTS }
-                )
+        ) { master ->
+            if (master) {
+                Crossfade(
+                    targetState = masterTab,
+                    label = "master_tab_crossfade",
+                    modifier = Modifier.fillMaxSize()
+                ) { tab ->
+                    when (tab) {
+                        MasterTab.DASHBOARD -> MasterDashboardScreen(
+                            settings = settings,
+                            workers = workerSnapshots,
+                            vaultEntries = vaultEntries,
+                            syncStatusText = syncStatusText,
+                            nowMs = nowMs,
+                            isBusy = isBusy,
+                            modeSwitcher = modeSwitcherPill,
+                            onSyncNow = viewModel::syncMasterNow,
+                            onDeployAllFreeSlots = viewModel::deployAllFreeSlots,
+                            onDeployEntry = viewModel::deployEntryToFreeSlot,
+                            onRemoteLogoutSlot = viewModel::remoteLogoutSlot,
+                            onGoToSettings = { masterTab = MasterTab.SETTINGS },
+                            onGoToVault = { masterTab = MasterTab.VAULT }
+                        )
 
-                AppTab.SETTINGS -> SettingsScreen(
-                    accounts = accounts,
-                    settings = settings,
-                    autoexecFolders = autoexecFolders,
-                    hasAllFilesAccess = hasAllFilesAccess,
-                    hasOverlayPermission = hasOverlayPermission,
-                    isBusy = isBusy,
-                    onBatchUpdateTarget = viewModel::batchUpdateTarget,
-                    onCheckIntervalChange = viewModel::updateCheckInterval,
-                    onDisconnectTimeoutChange = viewModel::updateDisconnectTimeout,
-                    onLaunchDelayChange = viewModel::updateLaunchDelay,
-                    onCheckMethodChange = viewModel::updateCheckMethod,
-                    onEnableOverlayChange = viewModel::updateEnableOverlay,
-                    onAutoTileWindowsChange = viewModel::updateAutoTileWindows,
-                    onAutoLowGraphicsChange = viewModel::updateAutoLowGraphics,
-                    onAutoMuteAudioChange = viewModel::updateAutoMuteAudio,
-                    onCustomScriptChange = viewModel::updateCustomUserScript,
-                    onApplyOptimizerNow = viewModel::applyRobloxOptimizerNow,
-                    onRequestOverlayPermission = {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                            val intent = Intent(
-                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                Uri.parse("package:${context.packageName}")
-                            )
-                            overlaySettingsLauncher.launch(intent)
-                        }
-                    },
-                    onRequestAllFilesAccess = {
-                        allFilesLauncher.launch(AutoexecInstaller.buildAllFilesSettingsIntent(context))
-                    },
-                    onPickSafFolder = { safTreeLauncher.launch(null) },
-                    onAddCustomPath = viewModel::addCustomAutoexecPath,
-                    onRemoveCustomPath = viewModel::removeCustomAutoexecPath,
-                    onRemoveSafUri = viewModel::removeSafTreeUri,
-                    onRefreshFolders = viewModel::refreshAutoexecFolders,
-                    onInstallAutoexec = viewModel::installAutoexecScript,
-                    onCopyLuaScript = viewModel::copyLuaScriptToClipboard
-                )
+                        MasterTab.VAULT -> MasterVaultScreen(
+                            entries = vaultEntries,
+                            isSyncConfigured = settings.isSyncConfigured,
+                            hasFreeWorkerSlot = workerSnapshots.any { it.freeSlots > 0 },
+                            isBusy = isBusy,
+                            modeSwitcher = modeSwitcherPill,
+                            onAddBulkEntries = viewModel::addVaultBulk,
+                            onCopyCategoryAll = viewModel::copyVaultCategoryAll,
+                            onCopyIdPass = viewModel::copyVaultIdPass,
+                            onMoveCategory = viewModel::moveVaultCategory,
+                            onDeleteEntry = viewModel::deleteVaultEntry,
+                            onClearCategory = viewModel::clearVaultCategory,
+                            onDeployToFreeSlot = { entry -> viewModel.deployEntryToFreeSlot(entry, null) },
+                            onRemoteLogout = viewModel::remoteLogoutVaultEntry,
+                            onSyncNow = viewModel::syncMasterNow
+                        )
 
-                AppTab.ACCOUNTS -> AccountsScreen(
-                    accounts = accounts,
-                    copyFormat = settings.copyFormat,
-                    isBusy = isBusy,
-                    onScanClones = { viewModel.scanRobloxClones(autoTriggered = false) },
-                    onToggleSelectAll = viewModel::toggleSelectAll,
-                    onToggleSelection = viewModel::toggleAccountSelection,
-                    onToggleEnabled = viewModel::toggleAccountEnabled,
-                    onCopyFormatChange = viewModel::updateCopyFormat,
-                    onExtractSelectedCookies = viewModel::extractAndCopySelectedCookies,
-                    onExtractSingleCookie = viewModel::extractSingleCookieToAccount,
-                    onInjectCookieAndSave = viewModel::injectCookieAndSave,
-                    onBatchInjectCookies = viewModel::batchInjectCookiesAndSave,
-                    onCopyCleanCookies = viewModel::copyCleanCookies,
-                    onClearSavedCookie = viewModel::clearSavedCookie,
-                    onCopySingleCookie = viewModel::copySingleCookie,
-                    onRemoveAccount = viewModel::removeAccount
-                )
+                        MasterTab.SETTINGS -> MasterSettingsScreen(
+                            settings = settings,
+                            isBusy = isBusy,
+                            modeSwitcher = modeSwitcherPill,
+                            onSaveSyncConfig = viewModel::saveSyncConfig,
+                            onTestFirebaseConnection = viewModel::testFirebaseConnection,
+                            onPushRemoteConfig = viewModel::pushRemoteConfigToCloud
+                        )
+                    }
+                }
+            } else {
+                Crossfade(
+                    targetState = workerTab,
+                    label = "worker_tab_crossfade",
+                    modifier = Modifier.fillMaxSize()
+                ) { tab ->
+                    when (tab) {
+                        WorkerTab.REJOIN -> RejoinMonitorScreen(
+                            accounts = accounts,
+                            runtimeStates = runtimeStates,
+                            settings = settings,
+                            isWatchdogRunning = isWatchdogRunning,
+                            isServerRunning = isServerRunning,
+                            isRooted = isRooted,
+                            isLaunchingAll = isLaunchingAll,
+                            activeCheckLabel = activeCheckLabel,
+                            activeCheckTimeMs = activeCheckTimeMs,
+                            isOverlayShowing = isOverlayShowing,
+                            logs = logs,
+                            nowMs = nowMs,
+                            onToggleWatchdog = handleToggleWatchdog,
+                            onRejoinSingle = viewModel::rejoinSingle,
+                            onRefreshRoot = viewModel::refreshRootStatus,
+                            onClearLogs = viewModel::clearLogs,
+                            onGoToAccounts = { workerTab = WorkerTab.ACCOUNTS },
+                            modeSwitcher = modeSwitcherPill
+                        )
+
+                        WorkerTab.SETTINGS -> SettingsScreen(
+                            accounts = accounts,
+                            settings = settings,
+                            autoexecFolders = autoexecFolders,
+                            hasAllFilesAccess = hasAllFilesAccess,
+                            hasOverlayPermission = hasOverlayPermission,
+                            isBusy = isBusy,
+                            onBatchUpdateTarget = viewModel::batchUpdateTarget,
+                            onCheckIntervalChange = viewModel::updateCheckInterval,
+                            onDisconnectTimeoutChange = viewModel::updateDisconnectTimeout,
+                            onLaunchDelayChange = viewModel::updateLaunchDelay,
+                            onCheckMethodChange = viewModel::updateCheckMethod,
+                            onEnableOverlayChange = viewModel::updateEnableOverlay,
+                            onAutoTileWindowsChange = viewModel::updateAutoTileWindows,
+                            onAutoLowGraphicsChange = viewModel::updateAutoLowGraphics,
+                            onAutoMuteAudioChange = viewModel::updateAutoMuteAudio,
+                            onCustomScriptChange = viewModel::updateCustomUserScript,
+                            onApplyOptimizerNow = viewModel::applyRobloxOptimizerNow,
+                            onRequestOverlayPermission = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                    val intent = Intent(
+                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                        Uri.parse("package:${context.packageName}")
+                                    )
+                                    overlaySettingsLauncher.launch(intent)
+                                }
+                            },
+                            onRequestAllFilesAccess = {
+                                allFilesLauncher.launch(AutoexecInstaller.buildAllFilesSettingsIntent(context))
+                            },
+                            onPickSafFolder = { safTreeLauncher.launch(null) },
+                            onAddCustomPath = viewModel::addCustomAutoexecPath,
+                            onRemoveCustomPath = viewModel::removeCustomAutoexecPath,
+                            onRemoveSafUri = viewModel::removeSafTreeUri,
+                            onRefreshFolders = viewModel::refreshAutoexecFolders,
+                            onInstallAutoexec = viewModel::installAutoexecScript,
+                            onCopyLuaScript = viewModel::copyLuaScriptToClipboard,
+                            onDeviceModeChange = viewModel::updateDeviceMode,
+                            onSaveSyncConfig = viewModel::saveSyncConfig,
+                            onTestFirebaseConnection = viewModel::testFirebaseConnection,
+                            modeSwitcher = modeSwitcherPill
+                        )
+
+                        WorkerTab.ACCOUNTS -> AccountsScreen(
+                            accounts = accounts,
+                            vaultEntries = vaultEntries,
+                            isSyncConfigured = settings.isSyncConfigured,
+                            hasFreeWorkerSlot = workerSnapshots.any { it.freeSlots > 0 },
+                            copyFormat = settings.copyFormat,
+                            isBusy = isBusy,
+                            onScanClones = { viewModel.scanRobloxClones(autoTriggered = false) },
+                            onToggleSelectAll = viewModel::toggleSelectAll,
+                            onToggleSelection = viewModel::toggleAccountSelection,
+                            onToggleEnabled = viewModel::toggleAccountEnabled,
+                            onCopyFormatChange = viewModel::updateCopyFormat,
+                            onExtractSelectedCookies = viewModel::extractAndCopySelectedCookies,
+                            onExtractSingleCookie = viewModel::extractSingleCookieToAccount,
+                            onInjectCookieAndSave = viewModel::injectCookieAndSave,
+                            onBatchInjectCookies = viewModel::batchInjectCookiesAndSave,
+                            onCopyCleanCookies = viewModel::copyCleanCookies,
+                            onClearSavedCookie = viewModel::clearSavedCookie,
+                            onCopySingleCookie = viewModel::copySingleCookie,
+                            onRemoveAccount = viewModel::removeAccount,
+                            onAddVaultBulk = viewModel::addVaultBulk,
+                            onCopyVaultCategoryAll = viewModel::copyVaultCategoryAll,
+                            onCopyVaultIdPass = viewModel::copyVaultIdPass,
+                            onMoveVaultCategory = viewModel::moveVaultCategory,
+                            onDeleteVaultEntry = viewModel::deleteVaultEntry,
+                            onDeployVaultEntry = { entry -> viewModel.deployEntryToFreeSlot(entry, null) },
+                            onRemoteLogoutVaultEntry = viewModel::remoteLogoutVaultEntry,
+                            onSyncVaultNow = viewModel::syncMasterNow,
+                            modeSwitcher = modeSwitcherPill
+                        )
+                    }
+                }
             }
         }
 
@@ -351,18 +478,21 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
             )
         }
 
-        // Floating Rounded Dark Chocolate Navigation Bar with Circular Caramel Indicator
+        // Floating Rounded Dark Chocolate Navigation Bar tailored to current mode
         FloatingSundaeNavBar(
-            items = navItems,
-            selectedIndex = currentTab.ordinal,
-            onSelect = { index -> currentTab = AppTab.entries[index] },
+            items = if (isMasterMode) masterNavItems else workerNavItems,
+            selectedIndex = if (isMasterMode) masterTab.ordinal else workerTab.ordinal,
+            onSelect = { index ->
+                if (isMasterMode) masterTab = MasterTab.entries[index]
+                else workerTab = WorkerTab.entries[index]
+            },
             modifier = Modifier.align(Alignment.BottomCenter)
         )
     }
 
-    // Auto-prompt missing permissions on app launch; each button and the whole dialog vanish once granted
+    // Only auto-prompt local device permissions in Cloud Worker Mode!
     val missingAnyPermission = !hasNotificationPermission || !hasOverlayPermission || !hasAllFilesAccess
-    if (missingAnyPermission && !permissionDialogDismissed) {
+    if (!isMasterMode && missingAnyPermission && !permissionDialogDismissed) {
         AutoPermissionDialog(
             needsNotification = !hasNotificationPermission,
             needsOverlay = !hasOverlayPermission,
@@ -519,4 +649,3 @@ private fun PermissionActionRow(
         }
     }
 }
-

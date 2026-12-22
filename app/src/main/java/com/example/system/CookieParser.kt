@@ -115,4 +115,68 @@ object CookieParser {
             }
         }
     }
+
+    /**
+     * Parses `id:password:cookie`, `id:cookie`, or raw `cookie` lines into VaultAccountEntry items
+     * while preserving internal `|_` sequences inside `.ROBLOSECURITY` cookies.
+     */
+    fun parseVaultEntries(
+        rawText: String,
+        defaultCategory: com.example.data.VaultCategory = com.example.data.VaultCategory.READY
+    ): List<com.example.data.VaultAccountEntry> {
+        val now = System.currentTimeMillis()
+        val parsed = mutableListOf<com.example.data.VaultAccountEntry>()
+
+        rawText.lines().forEach { rawLine ->
+            val line = rawLine.trim()
+            if (line.isEmpty()) return@forEach
+
+            val cookieMatch = extractPureCookie(line)
+            if (cookieMatch == null || cookieMatch.length < 20) return@forEach
+
+            val cookieStart = line.indexOf(cookieMatch)
+            var username = ""
+            var password = ""
+
+            if (cookieStart > 0) {
+                val prefix = line.substring(0, cookieStart)
+                    .replace(Regex("(?i)\\.ROBLOSECURITY\\s*=\\s*$"), "")
+                    .trimEnd(':', '|', ',', ';', ' ', '\t')
+
+                val parts = prefix.split(':')
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+
+                if (parts.size >= 2) {
+                    username = parts[0].take(64)
+                    password = parts.drop(1).joinToString(":").take(128)
+                } else if (parts.size == 1) {
+                    val only = parts[0]
+                    if (only.length in 2..64 && !only.contains(' ')) {
+                        username = only
+                    }
+                }
+            }
+
+            val idBase = if (username.isNotBlank()) {
+                username.replace(Regex("[^A-Za-z0-9_-]"), "_").take(24)
+            } else {
+                "acc"
+            }
+            val uniqueId = "${idBase}_${java.util.UUID.randomUUID().toString().replace("-", "").take(8)}"
+
+            parsed.add(
+                com.example.data.VaultAccountEntry(
+                    id = uniqueId,
+                    username = username,
+                    password = password,
+                    cookie = cookieMatch,
+                    category = defaultCategory,
+                    updatedAtMs = now
+                )
+            )
+        }
+
+        return parsed.distinctBy { it.cookie }
+    }
 }

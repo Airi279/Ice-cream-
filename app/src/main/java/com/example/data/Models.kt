@@ -11,9 +11,33 @@ enum class CheckMethod(val storageKey: String) {
     }
 }
 
+enum class DeviceMode(val storageKey: String, val displayLabel: String) {
+    WORKER("worker", "เครื่องรอง/คลาวด์โฟน (Cloud Worker)"),
+    MASTER("master", "เครื่องหลัก (Master Phone)");
+
+    companion object {
+        fun fromKey(key: String?): DeviceMode =
+            entries.firstOrNull { it.storageKey == key } ?: WORKER
+    }
+}
+
+enum class VaultCategory(val key: String, val label: String) {
+    READY("ready", "พร้อมใช้งาน"),
+    FARMING("farming", "กำลังฟาร์ม"),
+    NEED_VERIFY("need_verify", "ติดยืนยันตัวตน"),
+    INVALID("invalid", "คุกกี้เสีย/โดนแบน");
+
+    companion object {
+        fun fromKey(key: String?): VaultCategory =
+            entries.firstOrNull { it.key == key } ?: READY
+    }
+}
+
 enum class CloneStatus {
     IN_GAME,
     WAITING,
+    KEY_REQUIRED,
+    NEED_VERIFY,
     DISCONNECTED
 }
 
@@ -35,9 +59,74 @@ data class CloneAccount(
     val placeId: String = "",
     val vipLink: String = "",
     val savedCookie: String = "",
+    val activeVaultEntryId: String = "",
     val enabled: Boolean = true,
     val selectedForBatch: Boolean = false
 )
+
+data class VaultAccountEntry(
+    val id: String,
+    val username: String = "",
+    val password: String = "",
+    val cookie: String,
+    val category: VaultCategory = VaultCategory.READY,
+    val assignedDevice: String = "",
+    val assignedPackage: String = "",
+    val placeId: String = "",
+    val updatedAtMs: Long = System.currentTimeMillis()
+) {
+    fun displayName(): String = when {
+        username.isNotBlank() -> username
+        else -> "ID-${id.take(6)}"
+    }
+
+    fun toRawLine(): String = when {
+        username.isNotBlank() && password.isNotBlank() -> "$username:$password:$cookie"
+        username.isNotBlank() -> "$username:$cookie"
+        else -> cookie
+    }
+
+    fun toIdPassLine(): String = when {
+        username.isNotBlank() && password.isNotBlank() -> "$username:$password"
+        username.isNotBlank() -> username
+        else -> id
+    }
+}
+
+data class WorkerSlotState(
+    val packageName: String,
+    val status: String,
+    val username: String = "",
+    val entryId: String = "",
+    val placeId: String = "",
+    val lastSeenMs: Long = 0L
+)
+
+data class WorkerStatusSnapshot(
+    val deviceId: String,
+    val deviceName: String,
+    val totalSlots: Int,
+    val activeSlots: Int,
+    val freeSlots: Int,
+    val updatedAtMs: Long,
+    val slotStatuses: List<WorkerSlotState> = emptyList()
+)
+
+data class RemoteCommand(
+    val id: String,
+    val action: String,
+    val targetDeviceId: String,
+    val targetPackage: String = "",
+    val entryId: String = "",
+    val placeId: String = "",
+    val vipLink: String = "",
+    val createdAtMs: Long = 0L
+) {
+    companion object {
+        const val ACTION_DEPLOY_ENTRY = "DEPLOY_ENTRY"
+        const val ACTION_REMOTE_LOGOUT = "REMOTE_LOGOUT"
+    }
+}
 
 data class CloneRuntimeState(
     val packageName: String,
@@ -52,6 +141,17 @@ data class CloneRuntimeState(
     val rejoinCount: Int = 0
 )
 
+data class RemoteCloudConfig(
+    val checkIntervalSec: Int = 10,
+    val disconnectTimeoutSec: Int = 40,
+    val launchDelaySec: Int = 5,
+    val autoTileWindows: Boolean = true,
+    val autoLowGraphics: Boolean = true,
+    val autoMuteAudio: Boolean = true,
+    val customUserScript: String = "",
+    val updatedAtMs: Long = 0L
+)
+
 data class WatchdogSettings(
     val checkIntervalSec: Int = 10,
     val disconnectTimeoutSec: Int = 40,
@@ -64,8 +164,17 @@ data class WatchdogSettings(
     val autoTileWindows: Boolean = true,
     val autoLowGraphics: Boolean = true,
     val autoMuteAudio: Boolean = true,
-    val customUserScript: String = ""
-)
+    val customUserScript: String = "",
+    val deviceMode: DeviceMode = DeviceMode.WORKER,
+    val syncPasscode: String = "",
+    val firebaseDbUrl: String = "",
+    val deviceName: String = "Cloud-01",
+    val deviceId: String = "",
+    val lastAppliedRemoteConfigMs: Long = 0L
+) {
+    val isSyncConfigured: Boolean
+        get() = syncPasscode.trim().length >= 3 && firebaseDbUrl.trim().startsWith("https://")
+}
 
 data class AutoexecFolderInfo(
     val executorName: String,

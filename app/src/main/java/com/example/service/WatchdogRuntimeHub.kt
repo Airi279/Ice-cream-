@@ -45,6 +45,15 @@ object WatchdogRuntimeHub {
     private val _isOverlayShowing = MutableStateFlow(false)
     val isOverlayShowing: StateFlow<Boolean> = _isOverlayShowing.asStateFlow()
 
+    private val _workerSnapshots = MutableStateFlow<List<com.example.data.WorkerStatusSnapshot>>(emptyList())
+    val workerSnapshots: StateFlow<List<com.example.data.WorkerStatusSnapshot>> = _workerSnapshots.asStateFlow()
+
+    private val _vaultEntries = MutableStateFlow<List<com.example.data.VaultAccountEntry>>(emptyList())
+    val vaultEntries: StateFlow<List<com.example.data.VaultAccountEntry>> = _vaultEntries.asStateFlow()
+
+    private val _syncStatusText = MutableStateFlow("")
+    val syncStatusText: StateFlow<String> = _syncStatusText.asStateFlow()
+
     fun setWatchdogRunning(running: Boolean) {
         _isWatchdogRunning.value = running
     }
@@ -63,6 +72,18 @@ object WatchdogRuntimeHub {
 
     fun setOverlayShowing(showing: Boolean) {
         _isOverlayShowing.value = showing
+    }
+
+    fun setWorkerSnapshots(snapshots: List<com.example.data.WorkerStatusSnapshot>) {
+        _workerSnapshots.value = snapshots
+    }
+
+    fun setVaultEntries(entries: List<com.example.data.VaultAccountEntry>) {
+        _vaultEntries.value = entries
+    }
+
+    fun setSyncStatusText(text: String) {
+        _syncStatusText.value = text
     }
 
     fun updateActiveCheck(label: String, timeMs: Long = System.currentTimeMillis()) {
@@ -93,6 +114,16 @@ object WatchdogRuntimeHub {
                 status = CloneStatus.WAITING,
                 lastLaunchMs = now,
                 rejoinCount = if (isAutoRejoin) current.rejoinCount + 1 else current.rejoinCount
+            ))
+        }
+    }
+
+    fun clearRuntimeAfterLogout(packageName: String) {
+        _runtimeStates.update { map ->
+            map + (packageName to CloneRuntimeState(
+                packageName = packageName,
+                status = CloneStatus.DISCONNECTED,
+                processRunning = false
             ))
         }
     }

@@ -94,6 +94,7 @@ fun RejoinMonitorScreen(
     onRefreshRoot: () -> Unit,
     onClearLogs: () -> Unit,
     onGoToAccounts: () -> Unit,
+    modeSwitcher: @Composable () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val enabledAccounts = remember(accounts) { accounts.filter { it.enabled } }
@@ -101,11 +102,15 @@ fun RejoinMonitorScreen(
         enabledAccounts.count { runtimeStates[it.packageName]?.status == CloneStatus.IN_GAME }
     }
     val waitingCount = remember(enabledAccounts, runtimeStates) {
-        enabledAccounts.count { runtimeStates[it.packageName]?.status == CloneStatus.WAITING }
+        enabledAccounts.count {
+            val st = runtimeStates[it.packageName]?.status
+            st == CloneStatus.WAITING || st == CloneStatus.KEY_REQUIRED
+        }
     }
     val disconnectedCount = remember(enabledAccounts, runtimeStates) {
         enabledAccounts.count {
-            (runtimeStates[it.packageName]?.status ?: CloneStatus.DISCONNECTED) == CloneStatus.DISCONNECTED
+            val st = runtimeStates[it.packageName]?.status ?: CloneStatus.DISCONNECTED
+            st == CloneStatus.DISCONNECTED || st == CloneStatus.NEED_VERIFY
         }
     }
 
@@ -119,19 +124,8 @@ fun RejoinMonitorScreen(
         item(key = "header") {
             MeltingChocolateDripHeader(
                 title = stringResource(R.string.app_name),
-                subtitle = stringResource(R.string.monitor_subtitle),
-                trailing = {
-                    IconButton(
-                        onClick = onRefreshRoot,
-                        modifier = Modifier.testTag("refresh_root_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Refresh,
-                            contentDescription = "รีเฟรชสถานะ Root",
-                            tint = CaramelLight
-                        )
-                    }
-                }
+                subtitle = "Cloud Worker • เฝ้าดูจอเครื่องนี้",
+                trailing = modeSwitcher
             )
         }
 
@@ -178,6 +172,16 @@ fun RejoinMonitorScreen(
                             },
                             modifier = Modifier.weight(1f)
                         )
+                        IconButton(
+                            onClick = onRefreshRoot,
+                            modifier = Modifier.testTag("refresh_root_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Refresh,
+                                contentDescription = "รีเฟรชสถานะ Root",
+                                tint = CaramelLight
+                            )
+                        }
                     }
 
                     // Active watchdog check banner when running
@@ -543,6 +547,16 @@ private fun CloneLiveStatusCard(
             stringResource(R.string.status_waiting),
             AmberWarning,
             AmberContainer
+        )
+        CloneStatus.KEY_REQUIRED -> Triple(
+            "ติดคีย์ตัวรัน (รอใส่คีย์)",
+            AmberWarning,
+            AmberContainer
+        )
+        CloneStatus.NEED_VERIFY -> Triple(
+            "ติดยืนยันตัวตน",
+            CrimsonError,
+            CrimsonContainer
         )
         CloneStatus.DISCONNECTED -> Triple(
             stringResource(R.string.status_disconnected),

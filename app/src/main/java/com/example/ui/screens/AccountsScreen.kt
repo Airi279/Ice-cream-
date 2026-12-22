@@ -72,6 +72,8 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.CloneAccount
 import com.example.data.CookieCopyFormat
+import com.example.data.VaultAccountEntry
+import com.example.data.VaultCategory
 import com.example.system.ParsedCookieEntry
 import com.example.ui.components.CaramelPillButton
 import com.example.ui.components.MeltingChocolateDripHeader
@@ -93,12 +95,16 @@ import com.example.ui.theme.WaffleBorder
 
 private enum class AccountsSection(val label: String, val tag: String) {
     CLONES("เลือกจอโคลน", "accounts_tab_clones"),
-    COOKIE_LOGIN("ล็อกอินคุกกี้", "accounts_tab_cookie")
+    COOKIE_LOGIN("ล็อกอินคุกกี้", "accounts_tab_cookie"),
+    VAULT("คลัง 4 หมวด", "accounts_tab_vault")
 }
 
 @Composable
 fun AccountsScreen(
     accounts: List<CloneAccount>,
+    vaultEntries: List<VaultAccountEntry>,
+    isSyncConfigured: Boolean,
+    hasFreeWorkerSlot: Boolean,
     copyFormat: CookieCopyFormat,
     isBusy: Boolean,
     onScanClones: () -> Unit,
@@ -114,6 +120,15 @@ fun AccountsScreen(
     onClearSavedCookie: (String) -> Unit,
     onCopySingleCookie: (String) -> Unit,
     onRemoveAccount: (String) -> Unit,
+    onAddVaultBulk: (String, VaultCategory) -> Unit,
+    onCopyVaultCategoryAll: (VaultCategory) -> Unit,
+    onCopyVaultIdPass: (VaultAccountEntry) -> Unit,
+    onMoveVaultCategory: (VaultAccountEntry, VaultCategory) -> Unit,
+    onDeleteVaultEntry: (VaultAccountEntry) -> Unit,
+    onDeployVaultEntry: (VaultAccountEntry) -> Unit,
+    onRemoteLogoutVaultEntry: (VaultAccountEntry) -> Unit,
+    onSyncVaultNow: () -> Unit,
+    modeSwitcher: @Composable () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var activeSection by rememberSaveable { mutableStateOf(AccountsSection.CLONES) }
@@ -136,7 +151,8 @@ fun AccountsScreen(
     Column(modifier = modifier.fillMaxSize()) {
         MeltingChocolateDripHeader(
             title = "จัดการบัญชี",
-            subtitle = "แยกเลือกจอโคลน • ล็อกอินคุกกี้หลายจอ"
+            subtitle = "Cloud Worker • แอปโคลน & คุกกี้",
+            trailing = modeSwitcher
         )
 
         Box(
@@ -312,6 +328,25 @@ fun AccountsScreen(
                                     }
                                 )
                             }
+                        }
+                    }
+
+                    AccountsSection.VAULT -> {
+                        item(key = "vault_4_categories") {
+                            VaultCookieCard(
+                                entries = vaultEntries,
+                                isSyncConfigured = isSyncConfigured,
+                                hasFreeWorkerSlot = hasFreeWorkerSlot,
+                                isBusy = isBusy,
+                                onAddBulkEntries = onAddVaultBulk,
+                                onCopyCategoryAll = onCopyVaultCategoryAll,
+                                onCopyIdPass = onCopyVaultIdPass,
+                                onMoveCategory = onMoveVaultCategory,
+                                onDeleteEntry = onDeleteVaultEntry,
+                                onDeployToFreeSlot = onDeployVaultEntry,
+                                onRemoteLogout = onRemoteLogoutVaultEntry,
+                                onSyncNow = onSyncVaultNow
+                            )
                         }
                     }
                 }
