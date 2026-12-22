@@ -318,45 +318,40 @@ fun SettingsScreen(
                     title = stringResource(R.string.settings_autoexec_title),
                     accent = EmeraldPrimary
                 ) {
-                    // Storage Permission Banner
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (hasAllFilesAccess) EmeraldContainer else AmberContainer,
-                        border = BorderStroke(
-                            1.dp,
-                            (if (hasAllFilesAccess) EmeraldPrimary else AmberWarning).copy(alpha = 0.4f)
-                        )
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    // Storage Permission Banner & Button (auto-hide once granted)
+                    if (!hasAllFilesAccess) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = AmberContainer,
+                            border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.4f))
                         ) {
-                            Icon(
-                                imageVector = if (hasAllFilesAccess) Icons.Rounded.CheckCircle
-                                else Icons.Outlined.FolderOpen,
-                                contentDescription = null,
-                                tint = if (hasAllFilesAccess) EmeraldPrimary else AmberWarning,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = if (hasAllFilesAccess) "ได้รับสิทธิ์ MANAGE_EXTERNAL_STORAGE แล้ว"
-                                    else "ยังไม่ได้อนุญาตสิทธิ์เข้าถึงไฟล์ทั้งหมด",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = if (hasAllFilesAccess) EmeraldPrimary else AmberWarning
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.FolderOpen,
+                                    contentDescription = null,
+                                    tint = AmberWarning,
+                                    modifier = Modifier.size(20.dp)
                                 )
-                                Text(
-                                    text = "ติดตั้งอัตโนมัติทันทีตอนกดสแกนหาตัวโคลน",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = TextSecondary
-                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "ยังไม่ได้อนุญาตสิทธิ์เข้าถึงไฟล์ทั้งหมด",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = AmberWarning
+                                    )
+                                    Text(
+                                        text = "ติดตั้งสคริปต์ Autoexec อัตโนมัติทันทีตอนกดสแกน",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TextSecondary
+                                    )
+                                }
                             }
                         }
-                    }
 
-                    if (!hasAllFilesAccess) {
                         OutlinedButton(
                             onClick = onRequestAllFilesAccess,
                             modifier = Modifier

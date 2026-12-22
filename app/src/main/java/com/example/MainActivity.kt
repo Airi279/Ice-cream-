@@ -16,22 +16,41 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.ManageAccounts
+import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.ManageAccounts
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -42,24 +61,32 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.system.AutoexecInstaller
 import com.example.ui.MainViewModel
+import com.example.ui.components.CaramelPillButton
 import com.example.ui.components.FloatingSundaeNavBar
 import com.example.ui.components.SundaeNavItem
 import com.example.ui.screens.AccountsScreen
 import com.example.ui.screens.RejoinMonitorScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.theme.AmberContainer
+import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.BgChocolateSoft
 import com.example.ui.theme.BgObsidian
+import com.example.ui.theme.CaramelLight
 import com.example.ui.theme.CloneRejoinTheme
 import com.example.ui.theme.SurfaceSlate
 import com.example.ui.theme.SurfaceSlateHigh
 import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
 
 private enum class AppTab(val labelRes: Int) {
     REJOIN(R.string.tab_rejoin),
@@ -108,7 +135,10 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
     val autoexecFolders by viewModel.autoexecFolders.collectAsStateWithLifecycle()
     val hasAllFilesAccess by viewModel.hasAllFilesAccess.collectAsStateWithLifecycle()
     val hasOverlayPermission by viewModel.hasOverlayPermission.collectAsStateWithLifecycle()
+    val hasNotificationPermission by viewModel.hasNotificationPermission.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
+
+    var permissionDialogDismissed by rememberSaveable { mutableStateOf(false) }
 
     val runStartAndMinimize: () -> Unit = {
         val started = viewModel.startAndLaunchAll()
@@ -120,7 +150,14 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
+        viewModel.refreshPermissionStates()
         runStartAndMinimize()
+    }
+
+    val autoNotifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        viewModel.refreshPermissionStates()
     }
 
     val safTreeLauncher = rememberLauncherForActivityResult(
@@ -284,6 +321,7 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
                     onToggleSelection = viewModel::toggleAccountSelection,
                     onToggleEnabled = viewModel::toggleAccountEnabled,
                     onUpdateTarget = viewModel::updateAccountTarget,
+                    onBatchUpdateTarget = viewModel::batchUpdateTarget,
                     onCopyFormatChange = viewModel::updateCopyFormat,
                     onExtractSelectedCookies = viewModel::extractAndCopySelectedCookies,
                     onExtractSingleCookie = viewModel::extractSingleCookieToAccount,
@@ -321,4 +359,164 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
             modifier = Modifier.align(Alignment.BottomCenter)
         )
     }
+
+    // Auto-prompt missing permissions on app launch; each button and the whole dialog vanish once granted
+    val missingAnyPermission = !hasNotificationPermission || !hasOverlayPermission || !hasAllFilesAccess
+    if (missingAnyPermission && !permissionDialogDismissed) {
+        AutoPermissionDialog(
+            needsNotification = !hasNotificationPermission,
+            needsOverlay = !hasOverlayPermission,
+            needsAllFiles = !hasAllFilesAccess,
+            onRequestNotification = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    autoNotifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            },
+            onRequestOverlay = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    val intent = Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:${context.packageName}")
+                    )
+                    overlaySettingsLauncher.launch(intent)
+                }
+            },
+            onRequestAllFiles = {
+                allFilesLauncher.launch(AutoexecInstaller.buildAllFilesSettingsIntent(context))
+            },
+            onDismiss = { permissionDialogDismissed = true }
+        )
+    }
 }
+
+@Composable
+private fun AutoPermissionDialog(
+    needsNotification: Boolean,
+    needsOverlay: Boolean,
+    needsAllFiles: Boolean,
+    onRequestNotification: () -> Unit,
+    onRequestOverlay: () -> Unit,
+    onRequestAllFiles: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SurfaceSlate,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Security,
+                    contentDescription = null,
+                    tint = CaramelLight
+                )
+                Text(
+                    text = "อนุญาตสิทธิ์ที่จำเป็น",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = TextPrimary
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "กดอนุญาตด้านล่างเพื่อให้แอปทำงานอัตโนมัติได้ครบ พอให้สิทธิ์แล้วปุ่มจะหายไปเองครับ",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+                if (needsNotification) {
+                    PermissionActionRow(
+                        icon = Icons.Outlined.Notifications,
+                        title = "สิทธิ์แจ้งเตือน (Notifications)",
+                        subtitle = "จำเป็นสำหรับระบบเฝ้าดูเบื้องหลัง",
+                        buttonText = "อนุญาต",
+                        tag = "auto_grant_notif_button",
+                        onClick = onRequestNotification
+                    )
+                }
+                if (needsOverlay) {
+                    PermissionActionRow(
+                        icon = Icons.Outlined.Layers,
+                        title = "สิทธิ์หน้าต่างลอย (Overlay)",
+                        subtitle = "แสดงแถบสถานะไอดีเล็กๆ บนจอเกม",
+                        buttonText = "อนุญาต",
+                        tag = "auto_grant_overlay_button",
+                        onClick = onRequestOverlay
+                    )
+                }
+                if (needsAllFiles) {
+                    PermissionActionRow(
+                        icon = Icons.Outlined.FolderOpen,
+                        title = "สิทธิ์เข้าถึงไฟล์ทั้งหมด (All Files)",
+                        subtitle = "วางสคริปต์ Autoexec ให้อัตโนมัติ",
+                        buttonText = "อนุญาต",
+                        tag = "auto_grant_storage_button",
+                        onClick = onRequestAllFiles
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.testTag("auto_permission_later_button")) {
+                Text("ไว้ทีหลัง", color = TextSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+private fun PermissionActionRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    buttonText: String,
+    tag: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = AmberContainer,
+        border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = AmberWarning,
+                    modifier = Modifier.size(20.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                }
+            }
+            CaramelPillButton(
+                text = buttonText,
+                onClick = onClick,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag(tag)
+            )
+        }
+    }
+}
+

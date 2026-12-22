@@ -17,24 +17,19 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
-import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.ManageAccounts
 import androidx.compose.material.icons.rounded.Radar
-import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -59,15 +54,16 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -76,15 +72,14 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.CloneAccount
 import com.example.data.CookieCopyFormat
-import com.example.system.CookieParser
 import com.example.system.ParsedCookieEntry
 import com.example.ui.components.CaramelPillButton
 import com.example.ui.components.MeltingChocolateDripHeader
 import com.example.ui.components.SundaeCard
-import com.example.ui.theme.AmberWarning
+import com.example.ui.theme.BgObsidian
+import com.example.ui.theme.CaramelDeep
 import com.example.ui.theme.CaramelLight
 import com.example.ui.theme.CrimsonError
-import com.example.ui.theme.CyanContainer
 import com.example.ui.theme.EmeraldContainer
 import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.MonoFontFamily
@@ -96,6 +91,12 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.WaffleBorder
 
+private enum class AccountsSection(val label: String, val tag: String) {
+    CLONES("เลือกจอโคลน", "accounts_tab_clones"),
+    COOKIE_LOGIN("ล็อกอินคุกกี้", "accounts_tab_cookie"),
+    MAP_TARGET("ตั้งค่ารหัสแมพ", "accounts_tab_map")
+}
+
 @Composable
 fun AccountsScreen(
     accounts: List<CloneAccount>,
@@ -106,6 +107,7 @@ fun AccountsScreen(
     onToggleSelection: (String) -> Unit,
     onToggleEnabled: (String, Boolean) -> Unit,
     onUpdateTarget: (String, String, String) -> Unit,
+    onBatchUpdateTarget: (List<String>, String, String, Boolean) -> Unit,
     onCopyFormatChange: (CookieCopyFormat) -> Unit,
     onExtractSelectedCookies: () -> Unit,
     onExtractSingleCookie: (String) -> Unit,
@@ -117,6 +119,19 @@ fun AccountsScreen(
     onRemoveAccount: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var activeSection by rememberSaveable { mutableStateOf(AccountsSection.CLONES) }
+
+    // Independent selection states for Cookie Login and Map ID setup
+    var cookieSelectedPackages by remember { mutableStateOf(setOf<String>()) }
+    var mapSelectedPackages by remember { mutableStateOf(setOf<String>()) }
+
+    // Clean up deleted packages from independent sets
+    val allPkgSet = remember(accounts) { accounts.map { it.packageName }.toSet() }
+    LaunchedEffect(allPkgSet) {
+        cookieSelectedPackages = cookieSelectedPackages.intersect(allPkgSet)
+        mapSelectedPackages = mapSelectedPackages.intersect(allPkgSet)
+    }
+
     val selectedCount = remember(accounts) { accounts.count { it.selectedForBatch } }
     val allSelected = accounts.isNotEmpty() && selectedCount == accounts.size
 
@@ -124,10 +139,9 @@ fun AccountsScreen(
     var deleteTarget by remember { mutableStateOf<CloneAccount?>(null) }
 
     Column(modifier = modifier.fillMaxSize()) {
-        // Melting Chocolate Drip Header
         MeltingChocolateDripHeader(
             title = "จัดการบัญชี",
-            subtitle = "ล็อกอินคุกกี้หลายจอ • คัดแยก user:pass:cookie อัตโนมัติ"
+            subtitle = "แยกเลือกจอโคลน • ล็อกอินคุกกี้ • ตั้งค่ารหัสแมพ"
         )
 
         Box(
@@ -144,79 +158,205 @@ fun AccountsScreen(
                     top = 6.dp,
                     bottom = 112.dp
                 ),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // Dedicated Batch Cookie Login & Smart Parser Card
-                item {
-                    QuickCookieLoginCard(
-                        accounts = accounts,
-                        isBusy = isBusy,
-                        copyFormat = copyFormat,
-                        onToggleSelection = onToggleSelection,
-                        onToggleSelectAll = { onToggleSelectAll(!allSelected) },
-                        onBatchLogin = onBatchInjectCookies,
-                        onCopyCleanCookies = onCopyCleanCookies
+                // 1. Scan Clones Button ALWAYS AT THE VERY TOP
+                item(key = "top_scan_button") {
+                    CaramelPillButton(
+                        text = "สแกนหาแอปโคลน + ใส่สคริปต์ออโต้",
+                        icon = Icons.Rounded.Radar,
+                        loading = isBusy,
+                        onClick = onScanClones,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(54.dp)
+                            .testTag("scan_clones_button")
                     )
                 }
 
-                // Batch Tools Card
-                item {
-                    BatchToolsCard(
-                        totalCount = accounts.size,
-                        selectedCount = selectedCount,
-                        allSelected = allSelected,
-                        copyFormat = copyFormat,
-                        isBusy = isBusy,
-                        onScanClones = onScanClones,
-                        onToggleSelectAll = { onToggleSelectAll(!allSelected) },
-                        onCopyFormatChange = onCopyFormatChange,
-                        onExtractSelected = onExtractSelectedCookies
-                    )
-                }
-
-                if (accounts.isNotEmpty()) {
-                    item {
+                // 2. Clean 3-Part Section Switcher (Clones / Cookie Login / Map Target)
+                item(key = "section_selector") {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(50),
+                        color = SurfaceSlate,
+                        border = BorderStroke(1.dp, WaffleBorder.copy(alpha = 0.35f))
+                    ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 2.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                                .padding(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            Text(
-                                text = "รายการตัวโคลน (${accounts.size})",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = TextPrimary
-                            )
-                            Text(
-                                text = "บันทึกคุกกี้แล้ว ${accounts.count { it.savedCookie.isNotBlank() }} จอ",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = EmeraldPrimary
-                            )
+                            AccountsSection.entries.forEach { section ->
+                                val selected = activeSection == section
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(
+                                            if (selected) {
+                                                Brush.horizontalGradient(listOf(CaramelLight, CaramelDeep))
+                                            } else {
+                                                Brush.horizontalGradient(listOf(Color.Transparent, Color.Transparent))
+                                            }
+                                        )
+                                        .clickable { activeSection = section }
+                                        .testTag(section.tag),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = section.label,
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                        ),
+                                        color = if (selected) OnAccentDark else TextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                         }
                     }
                 }
 
-                if (accounts.isEmpty()) {
-                    item { EmptyAccountsCard(onScanClones = onScanClones) }
-                } else {
-                    items(items = accounts, key = { it.packageName }) { account ->
-                        AccountCloneCard(
-                            account = account,
-                            onToggleSelection = { onToggleSelection(account.packageName) },
-                            onToggleEnabled = { onToggleEnabled(account.packageName, it) },
-                            onSaveTarget = { placeId, vipLink ->
-                                onUpdateTarget(account.packageName, placeId, vipLink)
-                            },
-                            onPullCookie = { onExtractSingleCookie(account.packageName) },
-                            onCopyCookie = { onCopySingleCookie(account.savedCookie) },
-                            onReInjectSaved = {
-                                onInjectCookieAndSave(account.packageName, account.savedCookie, false)
-                            },
-                            onClearCookie = { onClearSavedCookie(account.packageName) },
-                            onOpenInjectDialog = { injectTarget = account },
-                            onOpenDeleteDialog = { deleteTarget = account }
-                        )
+                // 3. Active Section Body
+                when (activeSection) {
+                    AccountsSection.CLONES -> {
+                        item(key = "clone_batch_tools") {
+                            BatchExtractToolsCard(
+                                totalCount = accounts.size,
+                                selectedCount = selectedCount,
+                                allSelected = allSelected,
+                                copyFormat = copyFormat,
+                                isBusy = isBusy,
+                                onToggleSelectAll = { onToggleSelectAll(!allSelected) },
+                                onCopyFormatChange = onCopyFormatChange,
+                                onExtractSelected = onExtractSelectedCookies
+                            )
+                        }
+
+                        if (accounts.isNotEmpty()) {
+                            item(key = "clones_count_header") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 2.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "รายการจอโคลน (${accounts.size})",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = TextPrimary
+                                    )
+                                    Text(
+                                        text = "เปิดใช้งาน ${accounts.count { it.enabled }} จอ • มีคุกกี้ ${accounts.count { it.savedCookie.isNotBlank() }} จอ",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = EmeraldPrimary
+                                    )
+                                }
+                            }
+                        }
+
+                        if (accounts.isEmpty()) {
+                            item(key = "empty_clones") { EmptyAccountsCard(onScanClones = onScanClones) }
+                        } else {
+                            items(items = accounts, key = { it.packageName }) { account ->
+                                CloneSelectionCard(
+                                    account = account,
+                                    onToggleSelection = { onToggleSelection(account.packageName) },
+                                    onToggleEnabled = { onToggleEnabled(account.packageName, it) },
+                                    onPullCookie = { onExtractSingleCookie(account.packageName) },
+                                    onCopyCookie = { onCopySingleCookie(account.savedCookie) },
+                                    onClearCookie = { onClearSavedCookie(account.packageName) },
+                                    onOpenDeleteDialog = { deleteTarget = account }
+                                )
+                            }
+                        }
+                    }
+
+                    AccountsSection.COOKIE_LOGIN -> {
+                        item(key = "cookie_login_batch") {
+                            CookieLoginSectionCard(
+                                accounts = accounts,
+                                selectedPackages = cookieSelectedPackages,
+                                isBusy = isBusy,
+                                copyFormat = copyFormat,
+                                onTogglePackage = { pkg ->
+                                    cookieSelectedPackages = if (pkg in cookieSelectedPackages) {
+                                        cookieSelectedPackages - pkg
+                                    } else cookieSelectedPackages + pkg
+                                },
+                                onToggleSelectAll = {
+                                    cookieSelectedPackages = if (cookieSelectedPackages.size == accounts.size) {
+                                        emptySet()
+                                    } else allPkgSet
+                                },
+                                onBatchLogin = onBatchInjectCookies,
+                                onCopyCleanCookies = onCopyCleanCookies
+                            )
+                        }
+
+                        if (accounts.isNotEmpty()) {
+                            item(key = "cookie_single_header") {
+                                Text(
+                                    text = "ใส่หรือเปลี่ยนคุกกี้รายจอ (${accounts.size})",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = TextPrimary,
+                                    modifier = Modifier.padding(top = 4.dp)
+                                )
+                            }
+                            items(items = accounts, key = { "cookie_${it.packageName}" }) { account ->
+                                SingleCookieActionCard(
+                                    account = account,
+                                    onOpenInjectDialog = { injectTarget = account },
+                                    onReInjectSaved = {
+                                        onInjectCookieAndSave(account.packageName, account.savedCookie, false)
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    AccountsSection.MAP_TARGET -> {
+                        item(key = "map_target_batch") {
+                            BatchMapTargetCard(
+                                accounts = accounts,
+                                selectedPackages = mapSelectedPackages,
+                                onTogglePackage = { pkg ->
+                                    mapSelectedPackages = if (pkg in mapSelectedPackages) {
+                                        mapSelectedPackages - pkg
+                                    } else mapSelectedPackages + pkg
+                                },
+                                onToggleSelectAll = {
+                                    mapSelectedPackages = if (mapSelectedPackages.size == accounts.size) {
+                                        emptySet()
+                                    } else allPkgSet
+                                },
+                                onApplyBatchTarget = onBatchUpdateTarget
+                            )
+                        }
+
+                        if (accounts.isNotEmpty()) {
+                            item(key = "map_single_header") {
+                                Text(
+                                    text = "แก้ไขรหัสแมพแยกรายจอ (${accounts.size})",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = TextPrimary,
+                                    modifier = Modifier.padding(top = 4.dp)
+                                )
+                            }
+                            items(items = accounts, key = { "map_${it.packageName}" }) { account ->
+                                SingleMapTargetCard(
+                                    account = account,
+                                    onSaveTarget = { placeId, vipLink ->
+                                        onUpdateTarget(account.packageName, placeId, vipLink)
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -270,369 +410,18 @@ fun AccountsScreen(
     }
 }
 
-/**
- * Batch Cookie Login & Smart Parser Card.
- * - Paste multiple lines (supports user:pass:cookie, user:cookie, or raw cookies)
- * - Strips usernames/passwords and counts exact valid cookies live
- * - Ticks checkboxes per clone account (synced with batch selection)
- * - Shows pairing preview (#1 -> clone1, #2 -> clone2)
- * - Supports Clean in-place, Copy clean cookies, and Batch Inject + Save + Auto-Launch
- */
 @Composable
-private fun QuickCookieLoginCard(
-    accounts: List<CloneAccount>,
-    isBusy: Boolean,
-    copyFormat: CookieCopyFormat,
-    onToggleSelection: (String) -> Unit,
-    onToggleSelectAll: () -> Unit,
-    onBatchLogin: (List<String>, List<ParsedCookieEntry>, Boolean) -> Unit,
-    onCopyCleanCookies: (List<ParsedCookieEntry>, Boolean) -> Unit
-) {
-    var bulkInput by remember { mutableStateOf("") }
-    var launchAfter by remember { mutableStateOf(true) }
-
-    val parseReport = remember(bulkInput) { CookieParser.parseBulkText(bulkInput) }
-    val selectedAccounts = remember(accounts) { accounts.filter { it.selectedForBatch } }
-    val allSelected = accounts.isNotEmpty() && selectedAccounts.size == accounts.size
-    val pairCount = minOf(selectedAccounts.size, parseReport.validCount)
-
-    SundaeCard(
-        borderColor = CaramelLight.copy(alpha = 0.55f),
-        elevation = 8.dp
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(CyanContainer),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Login,
-                    contentDescription = null,
-                    tint = CaramelLight,
-                    modifier = Modifier.size(19.dp)
-                )
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "ล็อกอินด้วยคุกกี้แบบหลายจอ",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                    color = TextPrimary
-                )
-                Text(
-                    text = "รองรับ user:pass:cookie • คัดเอาเฉพาะคุกกี้ & นับจำนวนให้อัตโนมัติ",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextSecondary
-                )
-            }
-        }
-
-        // Multi-line Bulk Paste Input
-        OutlinedTextField(
-            value = bulkInput,
-            onValueChange = { bulkInput = it },
-            label = { Text("วางคุกกี้ได้หลายบรรทัด (1 บรรทัด / 1 ไอดี)") },
-            placeholder = {
-                Text(
-                    "user1:pass1:_|WARNING:-DO-NOT-SHARE-THIS...\n_|WARNING:-DO-NOT-SHARE-THIS...",
-                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily, fontSize = 10.sp)
-                )
-            },
-            shape = RoundedCornerShape(16.dp),
-            minLines = 3,
-            maxLines = 6,
-            textStyle = MaterialTheme.typography.bodySmall.copy(
-                fontFamily = MonoFontFamily,
-                fontSize = 10.sp,
-                lineHeight = 14.sp
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("quick_cookie_login_input")
-        )
-
-        // Live Cookie Counter Chips
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Surface(
-                shape = RoundedCornerShape(50),
-                color = if (parseReport.validCount > 0) EmeraldContainer else SurfaceSlateHigh,
-                border = BorderStroke(
-                    1.dp,
-                    if (parseReport.validCount > 0) EmeraldPrimary.copy(alpha = 0.5f)
-                    else WaffleBorder.copy(alpha = 0.25f)
-                )
-            ) {
-                Text(
-                    text = "พบ ${parseReport.validCount} คุกกี้",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = if (parseReport.validCount > 0) EmeraldPrimary else TextMuted,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                )
-            }
-            Surface(
-                shape = RoundedCornerShape(50),
-                color = if (selectedAccounts.isNotEmpty()) CyanContainer else SurfaceSlateHigh,
-                border = BorderStroke(
-                    1.dp,
-                    if (selectedAccounts.isNotEmpty()) CaramelLight.copy(alpha = 0.5f)
-                    else WaffleBorder.copy(alpha = 0.25f)
-                )
-            ) {
-                Text(
-                    text = "ติ๊กเลือก ${selectedAccounts.size} จอ",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = if (selectedAccounts.isNotEmpty()) CaramelLight else TextMuted,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                )
-            }
-            if (parseReport.invalidLinesCount > 0) {
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = Color(0xFF401A21)
-                ) {
-                    Text(
-                        text = "ข้าม ${parseReport.invalidLinesCount}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = CrimsonError,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                    )
-                }
-            }
-        }
-
-        // Clean / Copy Extracted Cookies Row
-        if (parseReport.validCount > 0) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(
-                    onClick = {
-                        bulkInput = CookieParser.formatCleanCookies(
-                            parseReport.entries,
-                            includeUsername = false
-                        )
-                    },
-                    shape = RoundedCornerShape(50),
-                    border = BorderStroke(1.dp, WaffleBorder.copy(alpha = 0.5f)),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("clean_cookies_button"),
-                    contentPadding = PaddingValues(horizontal = 10.dp)
-                ) {
-                    Text(
-                        text = "คัดเฉพาะคุกกี้",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = TextPrimary,
-                        maxLines = 1
-                    )
-                }
-                FilledTonalButton(
-                    onClick = {
-                        onCopyCleanCookies(
-                            parseReport.entries,
-                            copyFormat == CookieCopyFormat.USER_AND_COOKIE
-                        )
-                    },
-                    shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = EmeraldContainer,
-                        contentColor = EmeraldPrimary
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("copy_parsed_cookies_button"),
-                    contentPadding = PaddingValues(horizontal = 10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.ContentCopy,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "คัดลอก (${parseReport.validCount})",
-                        style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1
-                    )
-                }
-            }
-        }
-
-        // Clone Checkboxes Selector inside the Card
-        if (accounts.isEmpty()) {
-            Text(
-                text = "ยังไม่มีตัวโคลนในรายการ — กดสแกนด้านล่างเพื่อดึงแอป com.roblox* ทั้งหมด",
-                style = MaterialTheme.typography.bodySmall,
-                color = AmberWarning
-            )
-        } else {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "ติ๊กเลือกจอโคลนที่จะใส่คุกกี้:",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = TextPrimary
-                )
-                TextButton(
-                    onClick = onToggleSelectAll,
-                    modifier = Modifier.testTag("login_select_all_button")
-                ) {
-                    Text(
-                        text = if (allSelected) "ยกเลิกทั้งหมด" else "ติ๊กทั้งหมด",
-                        color = CaramelLight
-                    )
-                }
-            }
-
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = SurfaceSlateHigh.copy(alpha = 0.7f),
-                border = BorderStroke(1.dp, WaffleBorder.copy(alpha = 0.25f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                    accounts.forEach { acc ->
-                        val selectedIdx = selectedAccounts.indexOfFirst { it.packageName == acc.packageName }
-                        val matchedEntry = if (selectedIdx >= 0) parseReport.entries.getOrNull(selectedIdx) else null
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onToggleSelection(acc.packageName) }
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Checkbox(
-                                checked = acc.selectedForBatch,
-                                onCheckedChange = { onToggleSelection(acc.packageName) },
-                                colors = CheckboxDefaults.colors(
-                                    checkedColor = CaramelLight,
-                                    checkmarkColor = OnAccentDark,
-                                    uncheckedColor = TextMuted
-                                )
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = acc.packageName,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (acc.selectedForBatch) TextPrimary else TextSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (matchedEntry != null) {
-                                    val userTag = if (matchedEntry.username.isNotBlank()) "@${matchedEntry.username}"
-                                    else "คุกกี้ #${selectedIdx + 1}"
-                                    Text(
-                                        text = "จับคู่: $userTag",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = EmeraldPrimary
-                                    )
-                                } else if (acc.selectedForBatch) {
-                                    Text(
-                                        text = "รอคุกกี้ลำดับ #${selectedIdx + 1}",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = AmberWarning
-                                    )
-                                }
-                            }
-                            if (acc.savedCookie.isNotBlank()) {
-                                Text(
-                                    text = "มีคุกกี้แล้ว",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = TextMuted,
-                                    modifier = Modifier.padding(end = 8.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Auto launch toggle
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { launchAfter = !launchAfter },
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                text = "เปิดเกมอัตโนมัติหลังล็อกอินสำเร็จ",
-                style = MaterialTheme.typography.bodySmall,
-                color = TextSecondary
-            )
-            Switch(
-                checked = launchAfter,
-                onCheckedChange = { launchAfter = it },
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = OnAccentDark,
-                    checkedTrackColor = EmeraldPrimary,
-                    uncheckedThumbColor = TextMuted,
-                    uncheckedTrackColor = SurfaceSlateHigh
-                )
-            )
-        }
-
-        // Primary Batch Inject Button
-        CaramelPillButton(
-            text = when {
-                pairCount > 0 -> "ล็อกอิน & บันทึกที่ติ๊ก ($pairCount จอ)"
-                else -> "ล็อกอินด้วย Cookie"
-            },
-            icon = Icons.Rounded.Login,
-            loading = isBusy,
-            enabled = pairCount > 0,
-            onClick = {
-                val pkgs = selectedAccounts.map { it.packageName }
-                val entries = parseReport.entries
-                bulkInput = ""
-                onBatchLogin(pkgs, entries, launchAfter)
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("quick_cookie_login_button")
-        )
-    }
-}
-
-@Composable
-private fun BatchToolsCard(
+private fun BatchExtractToolsCard(
     totalCount: Int,
     selectedCount: Int,
     allSelected: Boolean,
     copyFormat: CookieCopyFormat,
     isBusy: Boolean,
-    onScanClones: () -> Unit,
     onToggleSelectAll: () -> Unit,
     onCopyFormatChange: (CookieCopyFormat) -> Unit,
     onExtractSelected: () -> Unit
 ) {
     SundaeCard {
-        CaramelPillButton(
-            text = "สแกนหาแอปโคลน + ใส่สคริปต์ซ้ำ",
-            icon = Icons.Rounded.Radar,
-            loading = isBusy,
-            onClick = onScanClones,
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("scan_clones_button")
-        )
-
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -649,8 +438,7 @@ private fun BatchToolsCard(
                 contentPadding = PaddingValues(horizontal = 14.dp)
             ) {
                 Icon(
-                    imageVector = if (allSelected) Icons.Rounded.CheckBox
-                    else Icons.Rounded.CheckBoxOutlineBlank,
+                    imageVector = if (allSelected) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
                     contentDescription = null,
                     tint = EmeraldPrimary,
                     modifier = Modifier.size(18.dp)
@@ -665,7 +453,7 @@ private fun BatchToolsCard(
             }
             Spacer(modifier = Modifier.weight(1f))
             Text(
-                text = "เลือก $selectedCount/$totalCount",
+                text = "เลือกดึง $selectedCount/$totalCount",
                 style = MaterialTheme.typography.labelSmall,
                 color = if (selectedCount > 0) EmeraldPrimary else TextMuted
             )
@@ -714,38 +502,24 @@ private fun BatchToolsCard(
                 contentColor = EmeraldPrimary
             )
         ) {
-            Icon(
-                imageVector = Icons.Outlined.ContentCopy,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp)
-            )
+            Icon(imageVector = Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = "ดึง บันทึก & คัดลอกคุกกี้ ($selectedCount)",
-                style = MaterialTheme.typography.labelLarge
-            )
+            Text("ดึง บันทึก & คัดลอกคุกกี้ ($selectedCount)", style = MaterialTheme.typography.labelLarge)
         }
     }
 }
 
 @Composable
-private fun AccountCloneCard(
+private fun CloneSelectionCard(
     account: CloneAccount,
     onToggleSelection: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
-    onSaveTarget: (String, String) -> Unit,
     onPullCookie: () -> Unit,
     onCopyCookie: () -> Unit,
-    onReInjectSaved: () -> Unit,
     onClearCookie: () -> Unit,
-    onOpenInjectDialog: () -> Unit,
     onOpenDeleteDialog: () -> Unit
 ) {
-    var placeInput by remember(account.packageName, account.placeId) { mutableStateOf(account.placeId) }
-    var vipInput by remember(account.packageName, account.vipLink) { mutableStateOf(account.vipLink) }
     var revealCookie by remember(account.packageName) { mutableStateOf(false) }
-
-    val hasUnsavedChanges = placeInput.trim() != account.placeId || vipInput.trim() != account.vipLink
     val hasSavedCookie = account.savedCookie.isNotBlank()
 
     SundaeCard(
@@ -781,8 +555,9 @@ private fun AccountCloneCard(
                 )
                 val userText = if (account.robloxUsername.isNotBlank()) "@${account.robloxUsername}"
                 else account.displayLabel.ifBlank { "ยังไม่ทราบชื่อไอดี" }
+                val mapText = if (account.placeId.isNotBlank()) " • แมพ ${account.placeId}" else ""
                 Text(
-                    text = userText,
+                    text = userText + mapText,
                     style = MaterialTheme.typography.bodySmall,
                     color = if (account.robloxUsername.isNotBlank()) CaramelLight else TextSecondary,
                     maxLines = 1,
@@ -800,48 +575,32 @@ private fun AccountCloneCard(
                 ),
                 modifier = Modifier.testTag("account_switch_${account.packageName}")
             )
+            IconButton(
+                onClick = onOpenDeleteDialog,
+                modifier = Modifier.testTag("delete_account_${account.packageName}")
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.DeleteOutline,
+                    contentDescription = "ลบรายการ ${account.packageName}",
+                    tint = CrimsonError,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
         }
 
-        OutlinedTextField(
-            value = placeInput,
-            onValueChange = { placeInput = it },
-            singleLine = true,
-            shape = RoundedCornerShape(14.dp),
-            label = { Text("Place ID (เลขแมพ)") },
-            placeholder = { Text("เช่น 2753915549") },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("place_input_${account.packageName}")
-        )
-        OutlinedTextField(
-            value = vipInput,
-            onValueChange = { vipInput = it },
-            singleLine = true,
-            shape = RoundedCornerShape(14.dp),
-            label = { Text("ลิงก์ VIP Server (ไม่บังคับ)") },
-            placeholder = { Text("https://www.roblox.com/games/...") },
-            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("vip_input_${account.packageName}")
-        )
-
-        // Saved Cookie Slot
+        // Compact Saved Cookie Row
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
-            color = SurfaceSlateHigh.copy(alpha = 0.85f),
+            color = BgObsidian.copy(alpha = 0.45f),
             border = BorderStroke(
                 1.dp,
-                if (hasSavedCookie) EmeraldPrimary.copy(alpha = 0.45f)
-                else WaffleBorder.copy(alpha = 0.25f)
+                if (hasSavedCookie) EmeraldPrimary.copy(alpha = 0.35f) else WaffleBorder.copy(alpha = 0.2f)
             )
         ) {
             Column(
-                modifier = Modifier.padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -849,8 +608,7 @@ private fun AccountCloneCard(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = if (hasSavedCookie) "คุกกี้ที่บันทึกไว้ (Local)"
-                        else "ยังไม่มีคุกกี้บันทึกในช่องนี้",
+                        text = if (hasSavedCookie) "คุกกี้ที่บันทึกไว้ (Local)" else "ยังไม่มีคุกกี้บันทึก",
                         style = MaterialTheme.typography.labelMedium,
                         color = if (hasSavedCookie) EmeraldPrimary else TextMuted
                     )
@@ -895,7 +653,6 @@ private fun AccountCloneCard(
                         }
                     }
                 }
-
                 if (hasSavedCookie) {
                     Text(
                         text = if (revealCookie) account.savedCookie
@@ -909,71 +666,6 @@ private fun AccountCloneCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-            }
-        }
-
-        // Action Pill Buttons
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            if (hasUnsavedChanges) {
-                CaramelPillButton(
-                    text = "บันทึก",
-                    icon = Icons.Rounded.Save,
-                    onClick = { onSaveTarget(placeInput, vipInput) },
-                    modifier = Modifier.testTag("save_target_${account.packageName}")
-                )
-            }
-            if (hasSavedCookie) {
-                FilledTonalButton(
-                    onClick = onReInjectSaved,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp),
-                    shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = EmeraldContainer,
-                        contentColor = EmeraldPrimary
-                    ),
-                    contentPadding = PaddingValues(horizontal = 8.dp)
-                ) {
-                    Text("Inject ซ้ำ", style = MaterialTheme.typography.labelLarge, maxLines = 1)
-                }
-            }
-            FilledTonalButton(
-                onClick = onOpenInjectDialog,
-                modifier = Modifier
-                    .weight(1f)
-                    .height(48.dp)
-                    .testTag("inject_cookie_${account.packageName}"),
-                shape = RoundedCornerShape(50),
-                colors = ButtonDefaults.filledTonalButtonColors(
-                    containerColor = SurfaceSlateHigh,
-                    contentColor = CaramelLight
-                ),
-                contentPadding = PaddingValues(horizontal = 10.dp)
-            ) {
-                Icon(imageVector = Icons.Outlined.Key, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(
-                    text = if (hasSavedCookie) "เปลี่ยนคุกกี้" else "ล็อกอิน Cookie",
-                    style = MaterialTheme.typography.labelLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            IconButton(
-                onClick = onOpenDeleteDialog,
-                modifier = Modifier.testTag("delete_account_${account.packageName}")
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.DeleteOutline,
-                    contentDescription = "ลบรายการ ${account.packageName}",
-                    tint = CrimsonError,
-                    modifier = Modifier.size(22.dp)
-                )
             }
         }
     }
@@ -1010,8 +702,7 @@ private fun CookieLoginAndSaveDialog(
                     shape = RoundedCornerShape(14.dp),
                     label = { Text("วางค่า .ROBLOSECURITY") },
                     placeholder = { Text("_|WARNING:-DO-NOT-SHARE-THIS...") },
-                    visualTransformation = if (maskText) PasswordVisualTransformation()
-                    else VisualTransformation.None,
+                    visualTransformation = if (maskText) PasswordVisualTransformation() else VisualTransformation.None,
                     maxLines = 4,
                     textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
                     modifier = Modifier

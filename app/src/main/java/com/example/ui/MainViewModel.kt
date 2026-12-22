@@ -1,12 +1,15 @@
 package com.example.ui
 
+import android.Manifest
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AppPreferencesRepository
@@ -66,6 +69,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _hasOverlayPermission = MutableStateFlow(checkOverlayPermission())
     val hasOverlayPermission: StateFlow<Boolean> = _hasOverlayPermission.asStateFlow()
 
+    private val _hasNotificationPermission = MutableStateFlow(checkNotificationPermission())
+    val hasNotificationPermission: StateFlow<Boolean> = _hasNotificationPermission.asStateFlow()
+
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
 
@@ -87,6 +93,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun checkOverlayPermission(): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(appContext)
 
+    private fun checkNotificationPermission(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+
     fun refreshRootStatus() {
         viewModelScope.launch {
             val rooted = RootHelper.isRooted()
@@ -97,6 +110,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshPermissionStates() {
         _hasAllFilesAccess.value = AutoexecInstaller.hasAllFilesAccess()
         _hasOverlayPermission.value = checkOverlayPermission()
+        _hasNotificationPermission.value = checkNotificationPermission()
         refreshAutoexecFolders()
         if (isWatchdogRunning.value) {
             WatchdogForegroundService.refreshOverlay(appContext)
@@ -437,6 +451,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             emitMessage("บันทึก Place ID / ลิงก์ VIP ของ $packageName แล้ว")
+        }
+    }
+
+    fun batchUpdateTarget(
+        packageNames: List<String>,
+        placeId: String,
+        vipLink: String,
+        clearVip: Boolean = false
+    ) {
+        if (packageNames.isEmpty()) {
+            emitMessage("กรุณาติ๊กเลือกจอโคลนอย่างน้อย 1 จอ")
+            return
+        }
+        val cleanPlace = placeId.trim()
+        val cleanVip = vipLink.trim()
+        if (cleanPlace.isEmpty() && cleanVip.isEmpty() && !clearVip) {
+            emitMessage("กรุณากรอก Place ID หรือลิงก์ VIP Server ก่อนบันทึก")
+            return
+        }
+        val targetSet = packageNames.toSet()
+        viewModelScope.launch {
+            repository.updateAccounts { list ->
+                list.map { acc ->
+                    if (acc.packageName in targetSet) {
+                        acc.copy(
+                            placeId = if (cleanPlace.isNotEmpty()) cleanPlace else acc.placeId,
+                            vipLink = when {
+                                clearVip -> ""
+                                cleanVip.isNotEmpty() -> cleanVip
+                                else -> acc.vipLink
+                            }
+                        )
+                    } else acc
+                }
+            }
+            emitMessage("บันทึกรหัสแมพให้ ${targetSet.size} จอเรียบร้อยแล้ว")
         }
     }
 
