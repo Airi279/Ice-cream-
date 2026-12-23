@@ -28,7 +28,9 @@ import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Inventory2
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RocketLaunch
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -88,6 +90,9 @@ fun MasterDashboardScreen(
     onDeployAllFreeSlots: () -> Unit,
     onDeployEntry: (VaultAccountEntry, String?) -> Unit,
     onRemoteLogoutSlot: (String, String, String) -> Unit,
+    onRemoteStartAll: (String, String) -> Unit,
+    onRemoteStopAll: (String, String) -> Unit,
+    onFulfillWorkerRequest: (WorkerStatusSnapshot) -> Unit,
     onGoToSettings: () -> Unit,
     onGoToVault: () -> Unit,
     modifier: Modifier = Modifier
@@ -254,6 +259,47 @@ fun MasterDashboardScreen(
                             .testTag("master_deploy_all_free_button")
                     )
 
+                    // Remote Start / Stop All Cloud Clones
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = { onRemoteStartAll("ANY", "ทุกเครื่องคลาวด์") },
+                            enabled = settings.isSyncConfigured && !isBusy,
+                            shape = RoundedCornerShape(50),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = EmeraldContainer,
+                                contentColor = EmeraldPrimary
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("master_start_all_button")
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Start ทุกจอ", maxLines = 1)
+                        }
+                        FilledTonalButton(
+                            onClick = { onRemoteStopAll("ANY", "ทุกเครื่องคลาวด์") },
+                            enabled = settings.isSyncConfigured && !isBusy,
+                            shape = RoundedCornerShape(50),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = CrimsonContainer,
+                                contentColor = CrimsonError
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("master_stop_all_button")
+                        ) {
+                            Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Stop ทุกจอ", maxLines = 1)
+                        }
+                    }
+
                     if (readyEntries.isNotEmpty()) {
                         FilledTonalButton(
                             onClick = { onDeployEntry(readyEntries.first(), null) },
@@ -328,9 +374,13 @@ fun MasterDashboardScreen(
                         worker = worker,
                         nowMs = nowMs,
                         canDeploy = readyEntries.isNotEmpty(),
+                        isBusy = isBusy,
                         onDeployHere = {
                             readyEntries.firstOrNull()?.let { onDeployEntry(it, worker.deviceId) }
                         },
+                        onFulfillRequest = { onFulfillWorkerRequest(worker) },
+                        onStartWorker = { onRemoteStartAll(worker.deviceId, worker.deviceName) },
+                        onStopWorker = { onRemoteStopAll(worker.deviceId, worker.deviceName) },
                         onRemoteLogoutSlot = { slot ->
                             onRemoteLogoutSlot(worker.deviceId, slot.packageName, slot.entryId)
                         }
@@ -436,7 +486,11 @@ private fun CloudWorkerCard(
     worker: WorkerStatusSnapshot,
     nowMs: Long,
     canDeploy: Boolean,
+    isBusy: Boolean,
     onDeployHere: () -> Unit,
+    onFulfillRequest: () -> Unit,
+    onStartWorker: () -> Unit,
+    onStopWorker: () -> Unit,
     onRemoteLogoutSlot: (WorkerSlotState) -> Unit
 ) {
     val isOnline = (nowMs - worker.updatedAtMs) < 45_000L
@@ -463,18 +517,66 @@ private fun CloudWorkerCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "มีจอว่าง ${worker.freeSlots} จอ • กำลังรัน ${worker.activeSlots}/${worker.totalSlots} จอ",
+                    text = buildString {
+                        append("ว่าง ${worker.freeSlots} จอ • รัน ${worker.activeSlots}/${worker.totalSlots}")
+                        if (worker.requestedSlots > 0) append(" • ขอคุกกี้ ${worker.requestedSlots} ใบ")
+                    },
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (worker.freeSlots > 0) CyanSecondary else TextSecondary
+                    color = when {
+                        worker.requestedSlots > 0 -> AmberWarning
+                        worker.freeSlots > 0 -> CyanSecondary
+                        else -> TextSecondary
+                    }
                 )
             }
             if (worker.freeSlots > 0 && canDeploy) {
                 CaramelPillButton(
-                    text = "ส่งเข้าเครื่องนี้",
+                    text = if (worker.requestedSlots > 0) "ส่ง ${worker.requestedSlots} ใบ" else "ส่งเข้า",
                     icon = Icons.Rounded.RocketLaunch,
-                    onClick = onDeployHere,
+                    onClick = if (worker.requestedSlots > 0) onFulfillRequest else onDeployHere,
                     modifier = Modifier.height(48.dp)
                 )
+            }
+        }
+
+        // Per-worker remote Start / Stop controls
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilledTonalButton(
+                onClick = onStartWorker,
+                enabled = !isBusy,
+                shape = RoundedCornerShape(50),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = EmeraldContainer,
+                    contentColor = EmeraldPrimary
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("master_start_${worker.deviceId}")
+            ) {
+                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Start", maxLines = 1)
+            }
+            FilledTonalButton(
+                onClick = onStopWorker,
+                enabled = !isBusy,
+                shape = RoundedCornerShape(50),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = CrimsonContainer,
+                    contentColor = CrimsonError
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("master_stop_${worker.deviceId}")
+            ) {
+                Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Stop", maxLines = 1)
             }
         }
 

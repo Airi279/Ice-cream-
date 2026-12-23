@@ -387,19 +387,21 @@ internal fun CookieLoginSectionCard(
 internal fun BatchMapTargetCard(
     accounts: List<CloneAccount>,
     selectedPackages: Set<String>,
+    savedPlaceId: String = "",
+    savedVipLink: String = "",
     onTogglePackage: (String) -> Unit,
     onToggleSelectAll: () -> Unit,
     onApplyBatchTarget: (List<String>, String, String, Boolean) -> Unit
 ) {
-    var placeInput by remember { mutableStateOf("") }
-    var vipInput by remember { mutableStateOf("") }
+    var placeInput by remember(savedPlaceId) { mutableStateOf(savedPlaceId) }
+    var vipInput by remember(savedVipLink) { mutableStateOf(savedVipLink) }
     var clearVip by remember { mutableStateOf(false) }
 
     val selectedAccounts = remember(accounts, selectedPackages) {
         accounts.filter { it.packageName in selectedPackages }
     }
     val allSelected = accounts.isNotEmpty() && selectedAccounts.size == accounts.size
-    val canApply = selectedAccounts.isNotEmpty() && (placeInput.isNotBlank() || vipInput.isNotBlank() || clearVip)
+    val canApply = placeInput.isNotBlank() || vipInput.isNotBlank() || clearVip
 
     SundaeCard(
         borderColor = EmeraldPrimary.copy(alpha = 0.45f),
@@ -430,11 +432,35 @@ internal fun BatchMapTargetCard(
                     color = TextPrimary
                 )
                 Text(
-                    text = "เลือกจอที่จะตั้งค่าแมพแยกต่างหาก ไม่กระทบการเลือกจออื่น",
+                    text = "บันทึกถาวรในเครื่อง • เลือกใส่เฉพาะจอหรือทั้งหมดได้",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
             }
+        }
+
+        // Permanent saved status banner
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = if (savedPlaceId.isNotBlank() || savedVipLink.isNotBlank()) EmeraldContainer else SurfaceSlateHigh,
+            border = BorderStroke(
+                1.dp,
+                if (savedPlaceId.isNotBlank() || savedVipLink.isNotBlank()) EmeraldPrimary.copy(alpha = 0.5f)
+                else WaffleBorder.copy(alpha = 0.25f)
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = if (savedPlaceId.isNotBlank() || savedVipLink.isNotBlank()) {
+                    "✓ บันทึกถาวรแล้ว: แมพ ${savedPlaceId.ifBlank { "-" }}" +
+                        if (savedVipLink.isNotBlank()) " • มีลิงก์ VIP" else ""
+                } else {
+                    "ยังไม่ได้บันทึกเลขแมพถาวร"
+                },
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                color = if (savedPlaceId.isNotBlank() || savedVipLink.isNotBlank()) EmeraldPrimary else TextMuted,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+            )
         }
 
         OutlinedTextField(
@@ -572,7 +598,7 @@ internal fun BatchMapTargetCard(
             text = if (selectedAccounts.isNotEmpty()) {
                 "บันทึกรหัสแมพให้จอที่เลือก (${selectedAccounts.size} จอ)"
             } else {
-                "บันทึกรหัสแมพ"
+                "บันทึกเลขแมพถาวร"
             },
             icon = Icons.Rounded.Save,
             enabled = canApply,

@@ -181,6 +181,7 @@ object FirebaseVaultClient {
                 .put("totalSlots", snapshot.totalSlots)
                 .put("activeSlots", snapshot.activeSlots)
                 .put("freeSlots", snapshot.freeSlots)
+                .put("requestedSlots", snapshot.requestedSlots)
                 .put("updatedAtMs", snapshot.updatedAtMs)
                 .put("slotStatuses", slotsArr)
             request("PUT", url, payload.toString())
@@ -228,6 +229,7 @@ object FirebaseVaultClient {
                         totalSlots = obj.optInt("totalSlots", 0),
                         activeSlots = obj.optInt("activeSlots", 0),
                         freeSlots = obj.optInt("freeSlots", 0),
+                        requestedSlots = obj.optInt("requestedSlots", 0),
                         updatedAtMs = obj.optLong("updatedAtMs", 0L),
                         slotStatuses = slots
                     )
@@ -327,6 +329,8 @@ object FirebaseVaultClient {
                 .put("autoLowGraphics", config.autoLowGraphics)
                 .put("autoMuteAudio", config.autoMuteAudio)
                 .put("customUserScript", config.customUserScript)
+                .put("defaultPlaceId", config.defaultPlaceId.filter { it.isDigit() }.take(32))
+                .put("defaultVipLink", config.defaultVipLink.trim().take(512))
                 .put("updatedAtMs", config.updatedAtMs)
             request("PUT", url, payload.toString())
             Unit
@@ -345,14 +349,90 @@ object FirebaseVaultClient {
             val obj = JSONObject(body)
             RemoteCloudConfig(
                 checkIntervalSec = obj.optInt("checkIntervalSec", 10).coerceIn(3, 120),
-                disconnectTimeoutSec = obj.optInt("disconnectTimeoutSec", 40).coerceIn(10, 300),
+                disconnectTimeoutSec = obj.optInt("disconnectTimeoutSec", 90).coerceIn(10, 300),
                 launchDelaySec = obj.optInt("launchDelaySec", 5).coerceIn(1, 60),
                 autoTileWindows = obj.optBoolean("autoTileWindows", true),
                 autoLowGraphics = obj.optBoolean("autoLowGraphics", true),
                 autoMuteAudio = obj.optBoolean("autoMuteAudio", true),
                 customUserScript = obj.optString("customUserScript", ""),
+                defaultPlaceId = obj.optString("defaultPlaceId", "").filter { it.isDigit() }.take(32),
+                defaultVipLink = obj.optString("defaultVipLink", "").trim().take(512),
                 updatedAtMs = obj.optLong("updatedAtMs", 0L)
             )
+        }
+    }
+
+    /**
+     * Transient event-driven delivery queue: Master pushes ONLY the requested N entries
+     * into /vault/{passcode}/deliveries/{deviceId}/{entryId}.json, and Worker deletes each
+     * item immediately after consuming it so Firebase storage and egress stay tiny.
+     */
+    suspend fun pushDeliveryEntry(
+        baseUrl: String,
+        passcode: String,
+        deviceId: String,
+        entry: VaultAccountEntry
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val safeDev = sanitizeKey(deviceId)
+        val safeId = sanitizeKey(entry.id)
+        val url = buildEndpoint(baseUrl, passcode, "deliveries/$safeDev/$safeId")
+            ?: return@withContext Result.failure(IllegalArgumentException("ยังไม่ได้ตั้งค่าการซิงก์ Firebase"))
+        runCatching {
+            request("PUT", url, encodeVaultEntry(entry).toString())
+            Unit
+        }
+    }
+
+    suspend fun fetchDeliveriesForDevice(
+        baseUrl: String,
+        passcode: String,
+        deviceId: String
+    ): Result<List<VaultAccountEntry>> = withContext(Dispatchers.IO) {
+        val safeDev = sanitizeKey(deviceId)
+        val url = buildEndpoint(baseUrl, passcode, "deliveries/$safeDev")
+            ?: return@withContext Result.failure(IllegalArgumentException("ยังไม่ได้ตั้งค่าการซิงก์ Firebase"))
+        runCatching {
+            val body = request("GET", url, null)
+            if (body.isBlank() || body == "null") return@runCatching emptyList()
+            val root = JSONObject(body)
+            val result = mutableListOf<VaultAccountEntry>()
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val obj = root.optJSONObject(key) ?: continue
+                val cookie = obj.optString("cookie", "")
+                if (cookie.length < 15) continue
+                result.add(
+                    VaultAccountEntry(
+                        id = obj.optString("id", key),
+                        username = obj.optString("username", ""),
+                        password = obj.optString("password", ""),
+                        cookie = cookie,
+                        category = VaultCategory.fromKey(obj.optString("category")),
+                        assignedDevice = obj.optString("assignedDevice", ""),
+                        assignedPackage = obj.optString("assignedPackage", ""),
+                        placeId = obj.optString("placeId", ""),
+                        updatedAtMs = obj.optLong("updatedAtMs", System.currentTimeMillis())
+                    )
+                )
+            }
+            result.sortedBy { it.updatedAtMs }
+        }
+    }
+
+    suspend fun deleteDelivery(
+        baseUrl: String,
+        passcode: String,
+        deviceId: String,
+        entryId: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val safeDev = sanitizeKey(deviceId)
+        val safeId = sanitizeKey(entryId)
+        val url = buildEndpoint(baseUrl, passcode, "deliveries/$safeDev/$safeId")
+            ?: return@withContext Result.failure(IllegalArgumentException("ยังไม่ได้ตั้งค่าการซิงก์ Firebase"))
+        runCatching {
+            request("DELETE", url, null)
+            Unit
         }
     }
 

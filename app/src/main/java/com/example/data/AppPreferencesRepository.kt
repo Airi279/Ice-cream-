@@ -43,6 +43,9 @@ class AppPreferencesRepository(private val context: Context) {
         val FIREBASE_DB_URL = stringPreferencesKey("firebase_db_url")
         val DEVICE_NAME = stringPreferencesKey("device_name")
         val DEVICE_ID = stringPreferencesKey("device_id")
+        val DEFAULT_PLACE_ID = stringPreferencesKey("default_place_id")
+        val DEFAULT_VIP_LINK = stringPreferencesKey("default_vip_link")
+        val FOLLOW_MASTER = booleanPreferencesKey("follow_master")
         val LAST_APPLIED_REMOTE_CONFIG_MS = longPreferencesKey("last_applied_remote_config_ms")
         val CLONE_ACCOUNTS = stringPreferencesKey("clone_accounts_json")
         val VAULT_ENTRIES = stringPreferencesKey("vault_entries_json")
@@ -98,6 +101,9 @@ class AppPreferencesRepository(private val context: Context) {
             if (updated.deviceId.isNotBlank()) {
                 prefs[Keys.DEVICE_ID] = updated.deviceId.trim()
             }
+            prefs[Keys.DEFAULT_PLACE_ID] = updated.defaultPlaceId.trim()
+            prefs[Keys.DEFAULT_VIP_LINK] = updated.defaultVipLink.trim()
+            prefs[Keys.FOLLOW_MASTER] = updated.followMaster
             prefs[Keys.LAST_APPLIED_REMOTE_CONFIG_MS] = updated.lastAppliedRemoteConfigMs
         }
     }
@@ -184,7 +190,7 @@ class AppPreferencesRepository(private val context: Context) {
     private fun readSettingsFromPrefs(prefs: Preferences): WatchdogSettings {
         return WatchdogSettings(
             checkIntervalSec = (prefs[Keys.CHECK_INTERVAL_SEC] ?: 10).coerceIn(3, 120),
-            disconnectTimeoutSec = (prefs[Keys.DISCONNECT_TIMEOUT_SEC] ?: 40).coerceIn(10, 300),
+            disconnectTimeoutSec = (prefs[Keys.DISCONNECT_TIMEOUT_SEC] ?: 90).coerceIn(10, 300),
             launchDelaySec = (prefs[Keys.LAUNCH_DELAY_SEC] ?: 5).coerceIn(1, 60),
             checkMethod = CheckMethod.fromKey(prefs[Keys.CHECK_METHOD]),
             customAutoexecPaths = parseStringList(prefs[Keys.CUSTOM_AUTOEXEC_PATHS]),
@@ -200,6 +206,9 @@ class AppPreferencesRepository(private val context: Context) {
             firebaseDbUrl = prefs[Keys.FIREBASE_DB_URL] ?: "",
             deviceName = prefs[Keys.DEVICE_NAME] ?: "Cloud-01",
             deviceId = prefs[Keys.DEVICE_ID] ?: "",
+            defaultPlaceId = prefs[Keys.DEFAULT_PLACE_ID] ?: "",
+            defaultVipLink = prefs[Keys.DEFAULT_VIP_LINK] ?: "",
+            followMaster = prefs[Keys.FOLLOW_MASTER] ?: true,
             lastAppliedRemoteConfigMs = prefs[Keys.LAST_APPLIED_REMOTE_CONFIG_MS] ?: 0L
         )
     }

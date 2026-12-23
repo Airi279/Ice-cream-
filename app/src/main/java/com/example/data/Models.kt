@@ -25,7 +25,7 @@ enum class VaultCategory(val key: String, val label: String) {
     READY("ready", "พร้อมใช้งาน"),
     FARMING("farming", "กำลังฟาร์ม"),
     NEED_VERIFY("need_verify", "ติดยืนยันตัวตน"),
-    INVALID("invalid", "คุกกี้เสีย/โดนแบน");
+    INVALID("invalid", "ไอดีเสีย");
 
     companion object {
         fun fromKey(key: String?): VaultCategory =
@@ -108,6 +108,7 @@ data class WorkerStatusSnapshot(
     val totalSlots: Int,
     val activeSlots: Int,
     val freeSlots: Int,
+    val requestedSlots: Int = 0,
     val updatedAtMs: Long,
     val slotStatuses: List<WorkerSlotState> = emptyList()
 )
@@ -125,6 +126,8 @@ data class RemoteCommand(
     companion object {
         const val ACTION_DEPLOY_ENTRY = "DEPLOY_ENTRY"
         const val ACTION_REMOTE_LOGOUT = "REMOTE_LOGOUT"
+        const val ACTION_START_ALL = "START_ALL"
+        const val ACTION_STOP_ALL = "STOP_ALL"
     }
 }
 
@@ -143,18 +146,20 @@ data class CloneRuntimeState(
 
 data class RemoteCloudConfig(
     val checkIntervalSec: Int = 10,
-    val disconnectTimeoutSec: Int = 40,
+    val disconnectTimeoutSec: Int = 90,
     val launchDelaySec: Int = 5,
     val autoTileWindows: Boolean = true,
     val autoLowGraphics: Boolean = true,
     val autoMuteAudio: Boolean = true,
     val customUserScript: String = "",
+    val defaultPlaceId: String = "",
+    val defaultVipLink: String = "",
     val updatedAtMs: Long = 0L
 )
 
 data class WatchdogSettings(
     val checkIntervalSec: Int = 10,
-    val disconnectTimeoutSec: Int = 40,
+    val disconnectTimeoutSec: Int = 90,
     val launchDelaySec: Int = 5,
     val checkMethod: CheckMethod = CheckMethod.HYBRID,
     val customAutoexecPaths: List<String> = emptyList(),
@@ -170,6 +175,9 @@ data class WatchdogSettings(
     val firebaseDbUrl: String = "",
     val deviceName: String = "Cloud-01",
     val deviceId: String = "",
+    val defaultPlaceId: String = "",
+    val defaultVipLink: String = "",
+    val followMaster: Boolean = true,
     val lastAppliedRemoteConfigMs: Long = 0L
 ) {
     val isSyncConfigured: Boolean

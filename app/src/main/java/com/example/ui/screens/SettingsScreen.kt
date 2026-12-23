@@ -65,7 +65,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -130,6 +132,7 @@ fun SettingsScreen(
     onInstallAutoexec: () -> Unit,
     onCopyLuaScript: () -> Unit,
     onDeviceModeChange: (DeviceMode) -> Unit,
+    onFollowMasterChange: (Boolean) -> Unit,
     onSaveSyncConfig: (String, String, String) -> Unit,
     onTestFirebaseConnection: (String, String) -> Unit,
     modeSwitcher: @Composable () -> Unit,
@@ -171,22 +174,54 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
 
-            // Section 0: Device Mode (Master / Cloud Worker) & Personal Sync Passcode
+            // Section 0: Cloud Worker Sync & Follow Master Toggle (no duplicate Master radio!)
             item(key = "section_device_mode") {
                 DeviceModeAndSyncCard(
                     settings = settings,
                     isBusy = isBusy,
-                    onDeviceModeChange = onDeviceModeChange,
+                    onFollowMasterChange = onFollowMasterChange,
                     onSaveSyncConfig = onSaveSyncConfig,
                     onTestConnection = onTestFirebaseConnection
                 )
             }
 
+            if (settings.followMaster) {
+                item(key = "follow_master_notice") {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = SurfaceSlateHigh.copy(alpha = 0.7f),
+                        border = BorderStroke(1.dp, WaffleBorder.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudSync,
+                                contentDescription = null,
+                                tint = TextMuted,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "การตั้งค่าด้านล่างถูกปิดชั่วคราว (สีเทา) เพราะดึงจากเครื่องหลักอัตโนมัติ — ปิดสวิตช์ด้านบนหากต้องการแก้เอง",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextMuted
+                            )
+                        }
+                    }
+                }
+            }
+
             // Section 1: Map / Place ID & VIP Server Setup (Top #1)
             item(key = "section_map_target") {
+                DimmedWhenLocked(locked = settings.followMaster) {
                 BatchMapTargetCard(
                     accounts = accounts,
                     selectedPackages = mapSelectedPackages.intersect(allPkgSet),
+                    savedPlaceId = settings.defaultPlaceId,
+                    savedVipLink = settings.defaultVipLink,
                     onTogglePackage = { pkg ->
                         val current = mapSelectedPackages.intersect(allPkgSet)
                         mapSelectedPackages = if (pkg in current) current - pkg else current + pkg
@@ -197,10 +232,12 @@ fun SettingsScreen(
                     },
                     onApplyBatchTarget = onBatchUpdateTarget
                 )
+                }
             }
 
             // Section 2: Custom User Lua Script + Autoexec Installer (#2)
             item(key = "section_autoexec") {
+                DimmedWhenLocked(locked = settings.followMaster) {
                 SectionCard(
                     icon = Icons.Rounded.FolderSpecial,
                     title = stringResource(R.string.settings_autoexec_title),
@@ -468,10 +505,12 @@ fun SettingsScreen(
                         }
                     }
                 }
+                }
             }
 
             // Section 3: Watchdog Timers (#3)
             item(key = "section_timers") {
+                DimmedWhenLocked(locked = settings.followMaster) {
                 SectionCard(
                     icon = Icons.Rounded.Timer,
                     title = stringResource(R.string.settings_watchdog_title),
@@ -490,7 +529,7 @@ fun SettingsScreen(
                         label = stringResource(R.string.settings_disconnect_timeout),
                         value = settings.disconnectTimeoutSec,
                         range = 10..300,
-                        hint = "ค่าเริ่มต้น 40 วินาที",
+                        hint = "ค่าเริ่มต้น 90 วินาที",
                         testTagPrefix = "disconnect_timeout",
                         onValueChange = onDisconnectTimeoutChange
                     )
@@ -504,10 +543,12 @@ fun SettingsScreen(
                         onValueChange = onLaunchDelayChange
                     )
                 }
+                }
             }
 
             // Section 4: Check Method Radio Group
             item(key = "section_method") {
+                DimmedWhenLocked(locked = settings.followMaster) {
                 SectionCard(
                     icon = Icons.Rounded.RadioButtonChecked,
                     title = stringResource(R.string.settings_method_title),
@@ -536,10 +577,12 @@ fun SettingsScreen(
                         onClick = { onCheckMethodChange(CheckMethod.HYBRID) }
                     )
                 }
+                }
             }
 
             // Section 5: Floating Overlay & Auto-Tile Windows
             item(key = "section_overlay") {
+                DimmedWhenLocked(locked = settings.followMaster) {
                 SectionCard(
                     icon = Icons.Outlined.Layers,
                     title = "แถบสถานะลอย & จัดเรียงหน้าต่าง",
@@ -577,10 +620,12 @@ fun SettingsScreen(
                         testTag = "toggle_auto_tile_switch"
                     )
                 }
+                }
             }
 
             // Section 6: Auto Roblox Optimizer (Lowest Graphics & Mute Audio)
             item(key = "section_optimizer") {
+                DimmedWhenLocked(locked = settings.followMaster) {
                 SectionCard(
                     icon = Icons.Rounded.Tune,
                     title = "ตั้งค่า Roblox อัตโนมัติ (ลดแลค/ปิดเสียง)",
@@ -623,6 +668,7 @@ fun SettingsScreen(
                         Text("ปรับกราฟิกต่ำสุด & ปิดเสียงทุกตัวโคลนทันที")
                     }
                 }
+                }
             }
 
             item { Spacer(modifier = Modifier.height(12.dp)) }
@@ -656,10 +702,38 @@ fun SettingsScreen(
 }
 
 @Composable
+private fun DimmedWhenLocked(
+    locked: Boolean,
+    content: @Composable () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .alpha(if (locked) 0.42f else 1f)
+    ) {
+        content()
+        if (locked) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                event.changes.forEach { it.consume() }
+                            }
+                        }
+                    }
+            )
+        }
+    }
+}
+
+@Composable
 private fun DeviceModeAndSyncCard(
     settings: WatchdogSettings,
     isBusy: Boolean,
-    onDeviceModeChange: (DeviceMode) -> Unit,
+    onFollowMasterChange: (Boolean) -> Unit,
     onSaveSyncConfig: (String, String, String) -> Unit,
     onTestConnection: (String, String) -> Unit
 ) {
@@ -672,28 +746,35 @@ private fun DeviceModeAndSyncCard(
 
     SectionCard(
         icon = Icons.Rounded.CloudSync,
-        title = "โหมดการทำงานของเครื่องนี้ & ซิงก์คลาวด์",
+        title = "ซิงก์เครื่องฟาร์ม (Cloud Worker)",
         accent = CaramelLight
     ) {
         Text(
-            text = "บันทึกถาวรในเครื่อง เปิดแอปใหม่ไม่ต้องตั้งค่าซ้ำ ข้อมูลซิงก์ภายใต้ /vault/{passcode}/",
+            text = "สลับโหมด Master / Cloud ได้ที่ปุ่มมุมขวาบน • ข้อมูลซิงก์ภายใต้ /vault/{passcode}/",
             style = MaterialTheme.typography.bodySmall,
             color = TextMuted
         )
 
-        // Master / Worker toggle options
-        DeviceMode.entries.forEach { mode ->
-            val selected = settings.deviceMode == mode
-            CheckMethodOptionRow(
-                selected = selected,
-                title = mode.displayLabel,
-                subtitle = if (mode == DeviceMode.MASTER) {
-                    "ดูจอว่างคลาวด์ทั้งหมด สั่ง Deploy คุกกี้ และสั่งล็อกเอาต์จากระยะไกล"
+        // Follow Master toggle replaces the redundant Master radio button
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = if (settings.followMaster) EmeraldContainer.copy(alpha = 0.55f) else SurfaceSlateHigh,
+            border = BorderStroke(
+                1.dp,
+                if (settings.followMaster) EmeraldPrimary.copy(alpha = 0.55f) else OutlineSubtle
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            ToggleOptionRow(
+                title = "ดึงการตั้งค่าและไอดีจากเครื่องหลัก",
+                subtitle = if (settings.followMaster) {
+                    "เปิดอยู่ • ตั้งค่าด้านล่างล็อกเป็นสีเทาและรับค่าจากเครื่องหลักอัตโนมัติ"
                 } else {
-                    "ใช้สิทธิ์ Root (su) เต็มระบบ • แยกสถานะติดคีย์/ติดยืนยัน • ซิงก์จอทุก 10 วิ"
+                    "ปิดอยู่ • แก้เลขแมพ สคริปต์ และเวลาเองในเครื่องนี้ได้"
                 },
-                tag = "device_mode_${mode.storageKey}",
-                onClick = { onDeviceModeChange(mode) }
+                checked = settings.followMaster,
+                onCheckedChange = onFollowMasterChange,
+                testTag = "follow_master_switch"
             )
         }
 

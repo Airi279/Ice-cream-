@@ -354,6 +354,11 @@ object RootHelper {
 
         val stagedFile = File(context.cacheDir, "cookie_inject_${System.nanoTime()}.db")
         try {
+            // Freshly installed Roblox clones have no WebView Cookies DB until opened once.
+            val existingDb = findExistingCookieDb(packageName)
+            if (existingDb == null) {
+                ensureAppInitialized(context, packageName)
+            }
             val targetDbPath = findExistingCookieDb(packageName)
                 ?: "/data/data/$packageName/app_webview/Default/Cookies"
 
@@ -467,9 +472,15 @@ object RootHelper {
                 return@withContext CookieInjectResult(false, "เขียนไฟล์กลับไม่สำเร็จ: ${pushRes.output}")
             }
 
+            // Double-check the cookie DB actually contains .ROBLOSECURITY after writing
+            val verified = hasRobloSecurityCookie(context, packageName)
+            if (!verified) {
+                return@withContext CookieInjectResult(false, "เขียนคุกกี้ลง $packageName แล้วแต่ตรวจสอบไม่พบค่า (อาจต้องเปิดแอปเอง 1 ครั้งก่อน)")
+            }
+
             CookieInjectResult(
                 success = true,
-                message = "Inject คุกกี้ลง $packageName และบันทึกไว้ในช่องบัญชีแล้ว"
+                message = "Inject คุกกี้ลง $packageName สำเร็จและตรวจสอบผ่านแล้ว"
             )
         } catch (e: Exception) {
             CookieInjectResult(false, "เกิดข้อผิดพลาด: ${e.message ?: "unknown"}")
@@ -563,6 +574,33 @@ object RootHelper {
             if (res.output.contains("FOUND")) return path
         }
         return null
+    }
+
+    /**
+     * Launches a freshly installed clone app once so Android/Chromium creates its real
+     * WebView Cookies DB and SELinux context, polls until present (up to ~8s), then stops it.
+     */
+    private fun ensureAppInitialized(context: Context, packageName: String) {
+        runCatching {
+            val launchIntent = context.packageManager.getLaunchIntentForPackage(packageName)
+            if (launchIntent != null) {
+                launchIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(launchIntent)
+            } else {
+                runSuCommand(
+                    "monkey -p ${shQuote(packageName)} -c android.intent.category.LAUNCHER 1",
+                    timeoutSec = 6L
+                )
+            }
+            repeat(16) {
+                Thread.sleep(500L)
+                if (findExistingCookieDb(packageName) != null) {
+                    runSuCommand("am force-stop ${shQuote(packageName)}", timeoutSec = 5L)
+                    return
+                }
+            }
+            runSuCommand("am force-stop ${shQuote(packageName)}", timeoutSec = 5L)
+        }
     }
 
     private fun readCookieFromSqliteFile(file: File): String? {

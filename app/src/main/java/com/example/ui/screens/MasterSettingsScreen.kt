@@ -95,6 +95,8 @@ fun MasterSettingsScreen(
     var lowGraphicsDraft by remember(settings.autoLowGraphics) { mutableStateOf(settings.autoLowGraphics) }
     var muteAudioDraft by remember(settings.autoMuteAudio) { mutableStateOf(settings.autoMuteAudio) }
     var customScriptDraft by remember(settings.customUserScript) { mutableStateOf(settings.customUserScript) }
+    var defaultPlaceIdDraft by remember(settings.defaultPlaceId) { mutableStateOf(settings.defaultPlaceId) }
+    var defaultVipLinkDraft by remember(settings.defaultVipLink) { mutableStateOf(settings.defaultVipLink) }
 
     Column(modifier = modifier.fillMaxSize()) {
         MeltingChocolateDripHeader(
@@ -225,6 +227,68 @@ fun MasterSettingsScreen(
                             color = TextMuted
                         )
 
+                        // Permanent Map / Place ID & VIP Link badge + fields
+                        androidx.compose.material3.Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (settings.defaultPlaceId.isNotBlank() || settings.defaultVipLink.isNotBlank()) {
+                                com.example.ui.theme.EmeraldContainer
+                            } else {
+                                SurfaceSlateHigh
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (settings.defaultPlaceId.isNotBlank() || settings.defaultVipLink.isNotBlank()) {
+                                    EmeraldPrimary.copy(alpha = 0.5f)
+                                } else {
+                                    com.example.ui.theme.WaffleBorder.copy(alpha = 0.25f)
+                                }
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = if (settings.defaultPlaceId.isNotBlank() || settings.defaultVipLink.isNotBlank()) {
+                                    "✓ เลขแมพที่บันทึกถาวร: ${settings.defaultPlaceId.ifBlank { "-" }}" +
+                                        if (settings.defaultVipLink.isNotBlank()) " • มีลิงก์ VIP" else ""
+                                } else {
+                                    "ยังไม่ได้บันทึกเลขแมพสำหรับส่งให้เครื่องรอง"
+                                },
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = if (settings.defaultPlaceId.isNotBlank() || settings.defaultVipLink.isNotBlank()) {
+                                    EmeraldPrimary
+                                } else {
+                                    TextMuted
+                                },
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
+
+                        OutlinedTextField(
+                            value = defaultPlaceIdDraft,
+                            onValueChange = { defaultPlaceIdDraft = it.filter { ch -> ch.isDigit() } },
+                            singleLine = true,
+                            label = { Text("เลขแมพ (Place ID) ส่งให้เครื่องรองทุกเครื่อง") },
+                            placeholder = { Text("เช่น 2753915549") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("remote_place_id_input")
+                        )
+
+                        OutlinedTextField(
+                            value = defaultVipLinkDraft,
+                            onValueChange = { defaultVipLinkDraft = it },
+                            singleLine = true,
+                            label = { Text("ลิงก์ VIP Server (ไม่บังคับ)") },
+                            placeholder = { Text("https://www.roblox.com/games/...") },
+                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("remote_vip_link_input")
+                        )
+
+                        HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.45f))
+
                         RemoteSliderRow(
                             label = "รอบการเช็กสถานะ",
                             value = checkIntervalDraft,
@@ -314,6 +378,8 @@ fun MasterSettingsScreen(
                                         autoLowGraphics = lowGraphicsDraft,
                                         autoMuteAudio = muteAudioDraft,
                                         customUserScript = customScriptDraft,
+                                        defaultPlaceId = defaultPlaceIdDraft.filter { it.isDigit() },
+                                        defaultVipLink = defaultVipLinkDraft.trim(),
                                         updatedAtMs = System.currentTimeMillis()
                                     )
                                 )

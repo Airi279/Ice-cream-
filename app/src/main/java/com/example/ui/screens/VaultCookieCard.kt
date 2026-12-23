@@ -26,11 +26,15 @@ import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.rounded.AddCircleOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.RocketLaunch
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -38,6 +42,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -69,6 +74,7 @@ import com.example.ui.theme.EmeraldContainer
 import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.OutlineSubtle
+import com.example.ui.theme.SurfaceSlate
 import com.example.ui.theme.SurfaceSlateHigh
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
@@ -77,6 +83,8 @@ import com.example.ui.theme.WaffleBorder
 
 /**
  * 4-Category synced Cookie Vault supporting `id:password:cookie` (or raw `cookie`) format.
+ * "เพิ่มคุกกี้ไอดี" sits at the top, followed by all 4 category sections stacked vertically
+ * with live item counts beside each heading.
  */
 @Composable
 fun VaultCookieCard(
@@ -95,141 +103,69 @@ fun VaultCookieCard(
     onClearCategory: ((VaultCategory) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    var selectedCategory by rememberSaveable { mutableStateOf(VaultCategory.READY) }
     var bulkInput by remember { mutableStateOf("") }
-    var showBulkInput by rememberSaveable { mutableStateOf(false) }
+    var showBulkInput by rememberSaveable { mutableStateOf(true) }
     var confirmClearCategory by remember { mutableStateOf<VaultCategory?>(null) }
+    var collapsedCategories by remember { mutableStateOf(setOf<VaultCategory>()) }
 
-    val counts = remember(entries) {
-        VaultCategory.entries.associateWith { cat -> entries.count { it.category == cat } }
-    }
-    val visibleEntries = remember(entries, selectedCategory) {
-        entries.filter { it.category == selectedCategory }
+    val groupedEntries = remember(entries) {
+        VaultCategory.entries.associateWith { cat -> entries.filter { it.category == cat } }
     }
 
-    SundaeCard(modifier = modifier.fillMaxWidth()) {
-        // Header + Sync status button
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Inventory2,
-                contentDescription = null,
-                tint = CaramelLight,
-                modifier = Modifier.size(22.dp)
-            )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "คลังคุกกี้ 4 หมวด (id:pass:cookie)",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                    color = TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // TOP CARD: Header + "เพิ่มคุกกี้ไอดี"
+        SundaeCard(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Inventory2,
+                    contentDescription = null,
+                    tint = CaramelLight,
+                    modifier = Modifier.size(22.dp)
                 )
-                Text(
-                    text = if (isSyncConfigured) "ซิงก์กับห้องส่วนตัว Firebase แล้ว"
-                    else "เก็บในเครื่อง (ตั้งค่ารหัสห้องซิงก์ในหน้าตั้งค่า)",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (isSyncConfigured) EmeraldPrimary else TextMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            if (isSyncConfigured) {
-                IconButton(
-                    onClick = onSyncNow,
-                    enabled = !isBusy,
-                    modifier = Modifier.testTag("vault_sync_now_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Sync,
-                        contentDescription = "ซิงก์คลังคุกกี้",
-                        tint = CaramelLight
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "เพิ่มคุกกี้ไอดี",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = if (isSyncConfigured) "ทั้งหมด ${entries.size} ไอดี • ซิงก์กับห้องส่วนตัวแล้ว"
+                        else "ทั้งหมด ${entries.size} ไอดี • เก็บในเครื่อง",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isSyncConfigured) EmeraldPrimary else TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
-            }
-        }
-
-        // 4 Category Pill Chips (scrollable horizontally for narrow screens)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            VaultCategory.entries.forEach { category ->
-                val active = selectedCategory == category
-                val (accent, bg) = categoryColors(category)
-                val count = counts[category] ?: 0
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = if (active) bg else BgObsidian.copy(alpha = 0.55f),
-                    border = BorderStroke(
-                        width = if (active) 1.5.dp else 1.dp,
-                        color = if (active) accent else WaffleBorder.copy(alpha = 0.25f)
-                    ),
-                    modifier = Modifier
-                        .height(48.dp)
-                        .clickable { selectedCategory = category }
-                        .testTag("vault_chip_${category.key}")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                if (isSyncConfigured) {
+                    IconButton(
+                        onClick = onSyncNow,
+                        enabled = !isBusy,
+                        modifier = Modifier.testTag("vault_sync_now_button")
                     ) {
-                        Text(
-                            text = category.label,
-                            style = MaterialTheme.typography.labelLarge.copy(
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
-                            ),
-                            color = if (active) accent else TextSecondary,
-                            maxLines = 1
+                        Icon(
+                            imageVector = Icons.Outlined.Sync,
+                            contentDescription = "ซิงก์คลังคุกกี้",
+                            tint = CaramelLight
                         )
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = if (active) accent.copy(alpha = 0.2f) else SurfaceSlateHigh
-                        ) {
-                            Text(
-                                text = count.toString(),
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                color = if (active) accent else TextMuted,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
-                        }
                     }
                 }
             }
-        }
 
-        // Live Farming Total Banner when viewing FARMING
-        if (selectedCategory == VaultCategory.FARMING) {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = EmeraldContainer,
-                border = BorderStroke(1.dp, EmeraldPrimary.copy(alpha = 0.45f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = "กำลังฟาร์มอยู่: ${visibleEntries.size} ไอดี",
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                    color = EmeraldPrimary,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                )
-            }
-        }
-
-        // Category Action Buttons (Add Bulk + Copy All)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+            // Toggle expand/collapse for the "เพิ่มคุกกี้ไอดี" input box
             FilledTonalButton(
                 onClick = { showBulkInput = !showBulkInput },
                 modifier = Modifier
-                    .weight(1f)
+                    .fillMaxWidth()
                     .height(48.dp)
                     .testTag("vault_toggle_add_button"),
                 shape = RoundedCornerShape(50),
@@ -237,7 +173,7 @@ fun VaultCookieCard(
                     containerColor = CyanContainer,
                     contentColor = CyanSecondary
                 ),
-                contentPadding = PaddingValues(horizontal = 10.dp)
+                contentPadding = PaddingValues(horizontal = 12.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.AddCircleOutline,
@@ -246,151 +182,214 @@ fun VaultCookieCard(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = if (showBulkInput) "ซ่อนช่องวาง" else "เพิ่มหลายไอดี",
+                    text = if (showBulkInput) "ซ่อนช่องเพิ่มคุกกี้ไอดี" else "เพิ่มคุกกี้ไอดี",
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            OutlinedButton(
-                onClick = { onCopyCategoryAll(selectedCategory) },
-                enabled = visibleEntries.isNotEmpty(),
-                modifier = Modifier
-                    .weight(1f)
-                    .height(48.dp)
-                    .testTag("vault_copy_all_button"),
-                shape = RoundedCornerShape(50),
-                border = BorderStroke(1.dp, WaffleBorder.copy(alpha = 0.45f)),
-                contentPadding = PaddingValues(horizontal = 10.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.ContentCopy,
-                    contentDescription = null,
-                    tint = if (visibleEntries.isNotEmpty()) CaramelLight else TextMuted,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "คัดลอกทั้งหมด (${visibleEntries.size})",
-                    color = if (visibleEntries.isNotEmpty()) TextPrimary else TextMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
 
-        // Clear Stock action for Ready Stock (or any selected category when provided)
-        if (onClearCategory != null && selectedCategory == VaultCategory.READY && visibleEntries.isNotEmpty()) {
-            OutlinedButton(
-                onClick = { confirmClearCategory = VaultCategory.READY },
-                enabled = !isBusy,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .testTag("vault_clear_ready_button"),
-                shape = RoundedCornerShape(50),
-                border = BorderStroke(1.dp, CrimsonError.copy(alpha = 0.55f))
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.DeleteOutline,
-                    contentDescription = null,
-                    tint = CrimsonError,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "ล้างสต็อกพร้อมใช้งาน (${visibleEntries.size})",
-                    color = CrimsonError,
-                    maxLines = 1
-                )
-            }
-        }
+            if (showBulkInput) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = bulkInput,
+                        onValueChange = { bulkInput = it },
+                        label = { Text("วางคุกกี้ไอดี (id:pass:cookie) • ลงหมวดพร้อมใช้งานอัตโนมัติ") },
+                        placeholder = {
+                            Text(
+                                "user1:pass1:_|WARNING:-DO-NOT-SHARE-THIS...\n_|WARNING:-DO-NOT-SHARE-THIS...",
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily)
+                            )
+                        },
+                        textStyle = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = MonoFontFamily,
+                            fontSize = 11.sp
+                        ),
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("vault_bulk_input")
+                    )
 
-        // Expandable Bulk Multi-line Input (`id:password:cookie` or `cookie`)
-        if (showBulkInput) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = bulkInput,
-                    onValueChange = { bulkInput = it },
-                    label = { Text("วางรายการลงหมวด '${selectedCategory.label}'") },
-                    placeholder = {
-                        Text(
-                            "user1:pass1:_|WARNING:-DO-NOT-SHARE-THIS...\n_|WARNING:-DO-NOT-SHARE-THIS...",
-                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily)
-                        )
-                    },
-                    textStyle = MaterialTheme.typography.bodySmall.copy(
-                        fontFamily = MonoFontFamily,
-                        fontSize = 11.sp
-                    ),
-                    minLines = 3,
-                    maxLines = 6,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("vault_bulk_input")
-                )
-                CaramelPillButton(
-                    text = "นำเข้า & ซิงก์เข้าหมวด '${selectedCategory.label}'",
-                    icon = Icons.Outlined.CloudUpload,
-                    enabled = bulkInput.isNotBlank() && !isBusy,
-                    loading = isBusy,
-                    onClick = {
-                        val payload = bulkInput
-                        bulkInput = ""
-                        showBulkInput = false
-                        onAddBulkEntries(payload, selectedCategory)
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("vault_bulk_submit_button")
-                )
-            }
-        }
-
-        // Entries List
-        if (visibleEntries.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(BgObsidian.copy(alpha = 0.45f))
-                    .padding(16.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = "ยังไม่มีรายการในหมวด '${selectedCategory.label}'",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextMuted
-                )
-            }
-        } else {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                visibleEntries.take(60).forEach { entry ->
-                    VaultEntryRow(
-                        entry = entry,
-                        hasFreeWorkerSlot = hasFreeWorkerSlot,
-                        onCopyIdPass = { onCopyIdPass(entry) },
-                        onMoveToReady = { onMoveCategory(entry, VaultCategory.READY) },
-                        onMoveToInvalid = { onMoveCategory(entry, VaultCategory.INVALID) },
-                        onDeploy = { onDeployToFreeSlot(entry) },
-                        onRemoteLogout = { onRemoteLogout(entry) },
-                        onDelete = { onDeleteEntry(entry) }
+                    CaramelPillButton(
+                        text = "เพิ่มคุกกี้ไอดีเข้า 'พร้อมใช้งาน'",
+                        icon = Icons.Outlined.CloudUpload,
+                        enabled = bulkInput.isNotBlank() && !isBusy,
+                        loading = isBusy,
+                        onClick = {
+                            val payload = bulkInput
+                            bulkInput = ""
+                            onAddBulkEntries(payload, VaultCategory.READY)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("vault_bulk_submit_button")
                     )
                 }
-                if (visibleEntries.size > 60) {
+            }
+        }
+
+        // ALL 4 STATUS SECTIONS STACKED VERTICALLY WITH COUNTS BESIDE HEADINGS
+        VaultCategory.entries.forEach { category ->
+            val list = groupedEntries[category].orEmpty()
+            val (accent, bg) = categoryColors(category)
+            val isCollapsed = category in collapsedCategories
+
+            SundaeCard(
+                borderColor = accent.copy(alpha = 0.38f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("vault_section_${category.key}")
+            ) {
+                // Section Heading + Count right behind it + Collapse chevron
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            collapsedCategories = if (isCollapsed) {
+                                collapsedCategories - category
+                            } else {
+                                collapsedCategories + category
+                            }
+                        }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Text(
-                        text = "แสดง 60 จากทั้งหมด ${visibleEntries.size} รายการ (กดคัดลอกทั้งหมดเพื่อนำออกครบทุกไอดี)",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextMuted
+                        text = "${category.label} (${list.size})",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = accent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = bg,
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f))
+                    ) {
+                        Text(
+                            text = "${list.size}",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.ExtraBold),
+                            color = accent,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                        )
+                    }
+                    Icon(
+                        imageVector = if (isCollapsed) Icons.Rounded.ExpandMore else Icons.Rounded.ExpandLess,
+                        contentDescription = if (isCollapsed) "ขยายหมวด ${category.label}" else "ย่อหมวด ${category.label}",
+                        tint = TextSecondary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+
+                if (!isCollapsed) {
+                    // Section Action Buttons (Copy All Cookies always visible on every section + Clear Ready Stock)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { onCopyCategoryAll(category) },
+                            enabled = list.isNotEmpty(),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("vault_copy_all_${category.key}"),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(
+                                1.dp,
+                                if (list.isNotEmpty()) WaffleBorder.copy(alpha = 0.45f) else OutlineSubtle.copy(alpha = 0.3f)
+                            ),
+                            contentPadding = PaddingValues(horizontal = 10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.ContentCopy,
+                                contentDescription = null,
+                                tint = if (list.isNotEmpty()) CaramelLight else TextMuted,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "คัดลอกคุกกี้ทั้งหมด (${list.size})",
+                                color = if (list.isNotEmpty()) TextPrimary else TextMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (onClearCategory != null && category == VaultCategory.READY && list.isNotEmpty()) {
+                            OutlinedButton(
+                                onClick = { confirmClearCategory = VaultCategory.READY },
+                                enabled = !isBusy,
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("vault_clear_ready_button"),
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(1.dp, CrimsonError.copy(alpha = 0.55f)),
+                                contentPadding = PaddingValues(horizontal = 12.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.DeleteOutline,
+                                    contentDescription = null,
+                                    tint = CrimsonError,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("ล้าง", color = CrimsonError, maxLines = 1)
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
+
+                    if (list.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(BgObsidian.copy(alpha = 0.45f))
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "ยังไม่มีรายการในหมวด '${category.label}'",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextMuted
+                            )
+                        }
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            list.take(60).forEach { entry ->
+                                VaultEntryRow(
+                                    entry = entry,
+                                    hasFreeWorkerSlot = hasFreeWorkerSlot,
+                                    onCopyIdPass = { onCopyIdPass(entry) },
+                                    onMoveToReady = { onMoveCategory(entry, VaultCategory.READY) },
+                                    onMoveToInvalid = { onMoveCategory(entry, VaultCategory.INVALID) },
+                                    onDeploy = { onDeployToFreeSlot(entry) },
+                                    onRemoteLogout = { onRemoteLogout(entry) },
+                                    onDelete = { onDeleteEntry(entry) }
+                                )
+                            }
+                            if (list.size > 60) {
+                                Text(
+                                    text = "แสดง 60 จากทั้งหมด ${list.size} รายการ (กดคัดลอกทั้งหมดเพื่อนำออกครบ)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextMuted
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
     confirmClearCategory?.let { cat ->
-        androidx.compose.material3.AlertDialog(
+        AlertDialog(
             onDismissRequest = { confirmClearCategory = null },
-            containerColor = com.example.ui.theme.SurfaceSlate,
+            containerColor = SurfaceSlate,
             title = {
                 Text(
                     text = "ล้างหมวด '${cat.label}'?",
@@ -421,7 +420,7 @@ fun VaultCookieCard(
                 }
             },
             dismissButton = {
-                androidx.compose.material3.TextButton(onClick = { confirmClearCategory = null }) {
+                TextButton(onClick = { confirmClearCategory = null }) {
                     Text("ยกเลิก", color = TextSecondary)
                 }
             }
@@ -511,7 +510,6 @@ private fun VaultEntryRow(
                 overflow = TextOverflow.Ellipsis
             )
 
-            // Category-specific quick actions
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -534,7 +532,7 @@ private fun VaultEntryRow(
                             border = BorderStroke(1.dp, OutlineSubtle),
                             modifier = Modifier.height(48.dp)
                         ) {
-                            Text("ย้ายไปเสีย/แบน", color = CrimsonError, style = MaterialTheme.typography.labelMedium)
+                            Text("ย้ายไปไอดีเสีย", color = CrimsonError, style = MaterialTheme.typography.labelMedium)
                         }
                     }
 

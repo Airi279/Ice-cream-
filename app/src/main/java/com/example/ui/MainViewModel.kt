@@ -23,6 +23,7 @@ import com.example.data.RemoteCommand
 import com.example.data.VaultAccountEntry
 import com.example.data.VaultCategory
 import com.example.data.WatchdogSettings
+import com.example.data.WorkerStatusSnapshot
 import com.example.service.WatchdogForegroundService
 import com.example.service.WatchdogRuntimeHub
 import com.example.system.AutoexecInstaller
@@ -391,13 +392,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val scanned = RobloxLauncher.scanInstalledClones(appContext)
                 var addedCount = 0
+                val s = repository.settingsFlow.first()
                 if (scanned.isNotEmpty()) {
                     repository.updateAccounts { current ->
                         val existingMap = current.associateBy { it.packageName }
                         val merged = current.toMutableList()
                         for (item in scanned) {
                             if (!existingMap.containsKey(item.packageName)) {
-                                merged.add(item)
+                                merged.add(
+                                    item.copy(
+                                        placeId = item.placeId.ifBlank { s.defaultPlaceId },
+                                        vipLink = item.vipLink.ifBlank { s.defaultVipLink }
+                                    )
+                                )
                                 addedCount++
                             }
                         }
@@ -406,7 +413,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 // Auto-install Autoexec scripts automatically when scanning clones / launching app
-                val s = repository.settingsFlow.first()
                 val installRes = AutoexecInstaller.installToAllTargets(
                     context = appContext,
                     customPaths = s.customAutoexecPaths,
@@ -490,33 +496,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         vipLink: String,
         clearVip: Boolean = false
     ) {
-        if (packageNames.isEmpty()) {
-            emitMessage("กรุณาติ๊กเลือกจอโคลนอย่างน้อย 1 จอ")
-            return
-        }
-        val cleanPlace = placeId.trim()
-        val cleanVip = vipLink.trim()
+        val cleanPlace = placeId.filter { it.isDigit() }.take(32)
+        val cleanVip = vipLink.trim().take(512)
         if (cleanPlace.isEmpty() && cleanVip.isEmpty() && !clearVip) {
             emitMessage("กรุณากรอก Place ID หรือลิงก์ VIP Server ก่อนบันทึก")
             return
         }
         val targetSet = packageNames.toSet()
         viewModelScope.launch {
-            repository.updateAccounts { list ->
-                list.map { acc ->
-                    if (acc.packageName in targetSet) {
-                        acc.copy(
-                            placeId = if (cleanPlace.isNotEmpty()) cleanPlace else acc.placeId,
-                            vipLink = when {
-                                clearVip -> ""
-                                cleanVip.isNotEmpty() -> cleanVip
-                                else -> acc.vipLink
-                            }
-                        )
-                    } else acc
+            var savedPlace = ""
+            repository.updateSettings { current ->
+                savedPlace = cleanPlace.ifBlank { current.defaultPlaceId }
+                current.copy(
+                    defaultPlaceId = savedPlace,
+                    defaultVipLink = when {
+                        clearVip -> ""
+                        cleanVip.isNotEmpty() -> cleanVip
+                        else -> current.defaultVipLink
+                    }
+                )
+            }
+            if (targetSet.isNotEmpty()) {
+                repository.updateAccounts { list ->
+                    list.map { acc ->
+                        if (acc.packageName in targetSet) {
+                            acc.copy(
+                                placeId = if (cleanPlace.isNotEmpty()) cleanPlace else acc.placeId,
+                                vipLink = when {
+                                    clearVip -> ""
+                                    cleanVip.isNotEmpty() -> cleanVip
+                                    else -> acc.vipLink
+                                }
+                            )
+                        } else acc
+                    }
                 }
             }
-            emitMessage("บันทึกรหัสแมพให้ ${targetSet.size} จอเรียบร้อยแล้ว")
+            val placeLabel = if (savedPlace.isNotBlank()) "แมพ $savedPlace" else "ลิงก์ VIP"
+            val scopeLabel = if (targetSet.isNotEmpty()) " (${targetSet.size} จอ)" else " (ค่าเริ่มต้น)"
+            emitMessage("บันทึก${placeLabel}ถาวรแล้ว$scopeLabel")
         }
     }
 
@@ -745,6 +763,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setFollowMaster(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(followMaster = enabled) }
+            emitMessage(
+                if (enabled) "เปิดดึงการตั้งค่าและไอดีจากเครื่องหลัก (Master) อัตโนมัติแล้ว"
+                else "ปิดการล็อกตามเครื่องหลัก — สามารถปรับตั้งค่าเองในเครื่องนี้ได้"
+            )
+        }
+    }
+
     fun saveSyncConfig(passcode: String, firebaseDbUrl: String, deviceName: String) {
         viewModelScope.launch {
             val id = repository.ensureDeviceId()
@@ -905,18 +933,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val targetId = chosenWorker?.deviceId ?: "ANY"
             val targetLabel = chosenWorker?.deviceName ?: "คลาวด์ที่มีจอว่าง"
-            val defaultPlace = accounts.value.firstOrNull { it.placeId.isNotBlank() }?.placeId.orEmpty()
+            val defaultPlace = s.defaultPlaceId.ifBlank {
+                accounts.value.firstOrNull { it.placeId.isNotBlank() }?.placeId.orEmpty()
+            }
             val cmd = RemoteCommand(
                 id = "cmd_${UUID.randomUUID().toString().replace("-", "").take(12)}",
                 action = RemoteCommand.ACTION_DEPLOY_ENTRY,
                 targetDeviceId = targetId,
                 entryId = entry.id,
                 placeId = entry.placeId.ifBlank { defaultPlace },
+                vipLink = s.defaultVipLink,
                 createdAtMs = System.currentTimeMillis()
             )
             _isBusy.value = true
             try {
-                FirebaseVaultClient.upsertAccount(s.firebaseDbUrl, s.syncPasscode, entry)
+                if (targetId != "ANY") {
+                    FirebaseVaultClient.pushDeliveryEntry(s.firebaseDbUrl, s.syncPasscode, targetId, entry)
+                } else {
+                    FirebaseVaultClient.upsertAccount(s.firebaseDbUrl, s.syncPasscode, entry)
+                }
                 val res = FirebaseVaultClient.enqueueCommand(s.firebaseDbUrl, s.syncPasscode, cmd)
                 res.onSuccess {
                     emitMessage("ส่งคำสั่ง Deploy ${entry.displayName()} -> $targetLabel แล้ว")
@@ -1017,7 +1052,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             val count = minOf(ready.size, slotQueue.size)
-            val defaultPlace = accounts.value.firstOrNull { it.placeId.isNotBlank() }?.placeId.orEmpty()
+            val defaultPlace = s.defaultPlaceId.ifBlank {
+                accounts.value.firstOrNull { it.placeId.isNotBlank() }?.placeId.orEmpty()
+            }
 
             _isBusy.value = true
             try {
@@ -1031,14 +1068,107 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         targetDeviceId = targetDeviceId,
                         entryId = entry.id,
                         placeId = entry.placeId.ifBlank { defaultPlace },
+                        vipLink = s.defaultVipLink,
                         createdAtMs = System.currentTimeMillis() + i
                     )
-                    FirebaseVaultClient.upsertAccount(s.firebaseDbUrl, s.syncPasscode, entry)
+                    FirebaseVaultClient.pushDeliveryEntry(s.firebaseDbUrl, s.syncPasscode, targetDeviceId, entry)
                     if (FirebaseVaultClient.enqueueCommand(s.firebaseDbUrl, s.syncPasscode, cmd).isSuccess) {
                         sent++
                     }
                 }
-                emitMessage("ส่งคำสั่ง Deploy เข้าทุกจอว่างสำเร็จ $sent/$count จอแล้ว")
+                emitMessage("ส่งคุกกี้ผ่านคิวชั่วคราวเข้าทุกจอว่างสำเร็จ $sent/$count จอแล้ว")
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    /**
+     * Fulfills a Worker's on-demand cookie request (e.g., Worker requested 5 cookies -> sends ONLY 5)
+     * through the transient delivery queue so Firebase storage stays minimal.
+     */
+    fun fulfillWorkerRequest(worker: WorkerStatusSnapshot) {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            if (!s.isSyncConfigured) {
+                emitMessage("กรุณาตั้งค่า Firebase URL และรหัสห้องซิงก์ก่อนส่งคุกกี้")
+                return@launch
+            }
+            val need = worker.requestedSlots.coerceAtLeast(worker.freeSlots)
+            if (need <= 0) {
+                emitMessage("${worker.deviceName} ไม่มีจอว่างที่ต้องการคุกกี้เพิ่มเติม")
+                return@launch
+            }
+            val ready = vaultEntries.value.filter { it.category == VaultCategory.READY }
+            if (ready.isEmpty()) {
+                emitMessage("ไม่มีคุกกี้ในหมวด 'พร้อมใช้งาน'")
+                return@launch
+            }
+            val batch = ready.take(need)
+            val defaultPlace = s.defaultPlaceId.ifBlank {
+                accounts.value.firstOrNull { it.placeId.isNotBlank() }?.placeId.orEmpty()
+            }
+            _isBusy.value = true
+            try {
+                var sent = 0
+                batch.forEach { entry ->
+                    val payload = entry.copy(
+                        placeId = entry.placeId.ifBlank { defaultPlace },
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                    if (FirebaseVaultClient.pushDeliveryEntry(s.firebaseDbUrl, s.syncPasscode, worker.deviceId, payload).isSuccess) {
+                        sent++
+                    }
+                }
+                emitMessage("ส่งคุกกี้ตามคำขอ ${worker.deviceName} จำนวน $sent/$need ใบแล้ว (ลบอัตโนมัติหลังเครื่องรองรับ)")
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun remoteStartAll(targetDeviceId: String = "ANY", targetLabel: String = "ทุกเครื่องคลาวด์") {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            if (!s.isSyncConfigured) {
+                emitMessage("กรุณาตั้งค่า Firebase URL และรหัสห้องซิงก์ก่อนสั่งงาน")
+                return@launch
+            }
+            val cmd = RemoteCommand(
+                id = "cmd_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                action = RemoteCommand.ACTION_START_ALL,
+                targetDeviceId = targetDeviceId,
+                createdAtMs = System.currentTimeMillis()
+            )
+            _isBusy.value = true
+            try {
+                FirebaseVaultClient.enqueueCommand(s.firebaseDbUrl, s.syncPasscode, cmd)
+                    .onSuccess { emitMessage("ส่งคำสั่ง Start ทุกจอ -> $targetLabel แล้ว") }
+                    .onFailure { err -> emitMessage("ส่งคำสั่ง Start ไม่สำเร็จ: ${err.message}") }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun remoteStopAll(targetDeviceId: String = "ANY", targetLabel: String = "ทุกเครื่องคลาวด์") {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            if (!s.isSyncConfigured) {
+                emitMessage("กรุณาตั้งค่า Firebase URL และรหัสห้องซิงก์ก่อนสั่งงาน")
+                return@launch
+            }
+            val cmd = RemoteCommand(
+                id = "cmd_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                action = RemoteCommand.ACTION_STOP_ALL,
+                targetDeviceId = targetDeviceId,
+                createdAtMs = System.currentTimeMillis()
+            )
+            _isBusy.value = true
+            try {
+                FirebaseVaultClient.enqueueCommand(s.firebaseDbUrl, s.syncPasscode, cmd)
+                    .onSuccess { emitMessage("ส่งคำสั่งปิดทุกจอ (Stop) -> $targetLabel แล้ว") }
+                    .onFailure { err -> emitMessage("ส่งคำสั่งปิดไม่สำเร็จ: ${err.message}") }
             } finally {
                 _isBusy.value = false
             }
@@ -1052,10 +1182,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 emitMessage("กรุณาใส่ Firebase DB URL และรหัสห้องซิงก์ก่อนส่งการตั้งค่า")
                 return@launch
             }
+            val cleanPlace = config.defaultPlaceId.filter { it.isDigit() }.take(32)
+            val cleanVip = config.defaultVipLink.trim().take(512)
             val stamped = config.copy(
                 checkIntervalSec = config.checkIntervalSec.coerceIn(3, 120),
                 disconnectTimeoutSec = config.disconnectTimeoutSec.coerceIn(10, 300),
                 launchDelaySec = config.launchDelaySec.coerceIn(1, 60),
+                defaultPlaceId = cleanPlace,
+                defaultVipLink = cleanVip,
                 updatedAtMs = System.currentTimeMillis()
             )
             // Persist locally on Master too so reopening Master shows the last pushed values
@@ -1067,14 +1201,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     autoTileWindows = stamped.autoTileWindows,
                     autoLowGraphics = stamped.autoLowGraphics,
                     autoMuteAudio = stamped.autoMuteAudio,
-                    customUserScript = stamped.customUserScript
+                    customUserScript = stamped.customUserScript,
+                    defaultPlaceId = stamped.defaultPlaceId.ifBlank { current.defaultPlaceId },
+                    defaultVipLink = stamped.defaultVipLink.ifBlank { current.defaultVipLink }
                 )
             }
             _isBusy.value = true
             try {
                 FirebaseVaultClient.pushRemoteConfig(s.firebaseDbUrl, s.syncPasscode, stamped)
                     .onSuccess {
-                        emitMessage("อัปเดตการตั้งค่า & สคริปต์ไปยังคลาวด์โฟนทุกเครื่องเรียบร้อยแล้ว!")
+                        val mapPart = if (stamped.defaultPlaceId.isNotBlank()) {
+                            "เลขแมพ ${stamped.defaultPlaceId} "
+                        } else ""
+                        emitMessage("บันทึก${mapPart}ถาวร และส่งการตั้งค่าไปเครื่องรองทุกเครื่องแล้ว!")
                         WatchdogRuntimeHub.setSyncStatusText("Push Config ล่าสุดแล้ว")
                     }
                     .onFailure { err ->

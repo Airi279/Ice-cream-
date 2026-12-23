@@ -325,6 +325,9 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
                             onDeployAllFreeSlots = viewModel::deployAllFreeSlots,
                             onDeployEntry = viewModel::deployEntryToFreeSlot,
                             onRemoteLogoutSlot = viewModel::remoteLogoutSlot,
+                            onRemoteStartAll = viewModel::remoteStartAll,
+                            onRemoteStopAll = viewModel::remoteStopAll,
+                            onFulfillWorkerRequest = viewModel::fulfillWorkerRequest,
                             onGoToSettings = { masterTab = MasterTab.SETTINGS },
                             onGoToVault = { masterTab = MasterTab.VAULT }
                         )
@@ -422,6 +425,7 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
                             onInstallAutoexec = viewModel::installAutoexecScript,
                             onCopyLuaScript = viewModel::copyLuaScriptToClipboard,
                             onDeviceModeChange = viewModel::updateDeviceMode,
+                            onFollowMasterChange = viewModel::setFollowMaster,
                             onSaveSyncConfig = viewModel::saveSyncConfig,
                             onTestFirebaseConnection = viewModel::testFirebaseConnection,
                             modeSwitcher = modeSwitcherPill

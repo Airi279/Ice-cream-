@@ -250,6 +250,26 @@ $optimizerBlock
             )
         }
 
+        // Also discover Autoexec folders inside /storage/emulated/0/Android/data/<pkg>/...
+        // (covers executors that store files in scoped app data on Android 11+)
+        val discoveredAndroidData = discoverAndroidDataAutoexecPaths()
+        for (path in discoveredAndroidData) {
+            if (result.any { it.path == path }) continue
+            val scriptExists = fileExistsMaybeRoot(path, SCRIPT_FILE_NAME)
+            val customExists = fileExistsMaybeRoot(path, CUSTOM_SCRIPT_FILE_NAME)
+            val pkgHint = path.substringAfter("/Android/data/", "").substringBefore("/")
+            result.add(
+                AutoexecFolderInfo(
+                    executorName = if (pkgHint.isNotBlank()) "Android/data ($pkgHint)" else "Android/data",
+                    path = path,
+                    exists = true,
+                    scriptInstalled = scriptExists,
+                    customScriptInstalled = customExists,
+                    isCustom = false
+                )
+            )
+        }
+
         result
     }
 
@@ -314,7 +334,7 @@ $optimizerBlock
     }
 
     private fun writeScriptViaFile(folderPath: String, fileName: String, content: String): Boolean {
-        return runCatching {
+        val directOk = runCatching {
             val dir = File(folderPath)
             if (!dir.exists()) {
                 dir.mkdirs()
@@ -324,6 +344,56 @@ $optimizerBlock
             targetFile.writeText(content, Charsets.UTF_8)
             true
         }.getOrDefault(false)
+        if (directOk) return true
+
+        // Fallback via Root when targeting /storage/emulated/0/Android/data/...
+        return writeScriptViaRoot(folderPath, fileName, content)
+    }
+
+    private fun discoverAndroidDataAutoexecPaths(): List<String> {
+        val found = linkedSetOf<String>()
+        val probeCmd = """
+            find /storage/emulated/0/Android/data -maxdepth 4 -type d \( -iname 'autoexec' \) 2>/dev/null | head -n 25
+        """.trimIndent()
+        val res = RootHelper.runSuCommand(probeCmd, timeoutSec = 8L)
+        if (res.exitCode == 0 && res.output.isNotBlank()) {
+            res.output.lineSequence()
+                .map { it.trim() }
+                .filter { it.startsWith("/storage/emulated/0/Android/data/") && !it.contains("..") }
+                .forEach { found.add(it) }
+        }
+        return found.toList()
+    }
+
+    private fun fileExistsMaybeRoot(folderPath: String, fileName: String): Boolean {
+        val direct = runCatching {
+            val f = File(folderPath, fileName)
+            f.exists() && f.length() > 0L
+        }.getOrDefault(false)
+        if (direct) return true
+        val safePath = "$folderPath/$fileName".replace("'", "'\"'\"'")
+        val res = RootHelper.runSuCommand("[ -s '$safePath' ] && echo OK || echo NO", timeoutSec = 4L)
+        return res.output.contains("OK")
+    }
+
+    private fun writeScriptViaRoot(folderPath: String, fileName: String, content: String): Boolean {
+        val tmpFile = runCatching {
+            File.createTempFile("ice_autoexec_", ".lua").apply {
+                writeText(content, Charsets.UTF_8)
+            }
+        }.getOrNull() ?: return false
+        return try {
+            val qDir = "'${folderPath.replace("'", "'\"'\"'")}'"
+            val qDst = "'${"$folderPath/$fileName".replace("'", "'\"'\"'")}'"
+            val qSrc = "'${tmpFile.absolutePath.replace("'", "'\"'\"'")}'"
+            val res = RootHelper.runSuCommand(
+                "mkdir -p $qDir && cp -f $qSrc $qDst && chmod 644 $qDst",
+                timeoutSec = 8L
+            )
+            res.exitCode == 0
+        } finally {
+            runCatching { tmpFile.delete() }
+        }
     }
 
     private fun checkSafScriptExists(context: Context, treeUri: Uri, fileName: String): Boolean {
