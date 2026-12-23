@@ -81,6 +81,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _hasAllFilesAccess = MutableStateFlow(AutoexecInstaller.hasAllFilesAccess())
     val hasAllFilesAccess: StateFlow<Boolean> = _hasAllFilesAccess.asStateFlow()
 
+    // Per-device cooldown so Master won't double-send while Worker is booting/consuming deliveries
+    private val lastAutoFulfillByDevice = mutableMapOf<String, Long>()
+    private val autoFulfillCooldownMs = 35_000L
+
     private val _hasOverlayPermission = MutableStateFlow(checkOverlayPermission())
     val hasOverlayPermission: StateFlow<Boolean> = _hasOverlayPermission.asStateFlow()
 
@@ -773,6 +777,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setAutoSendOnRequest(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(autoSendOnRequest = enabled) }
+            emitMessage(
+                if (enabled) "เปิดส่งคุกกี้อัตโนมัติเมื่อเครื่องรองขอมาแล้ว"
+                else "ปิดส่งอัตโนมัติ — กดส่งเองเมื่อพร้อม"
+            )
+        }
+    }
+
     fun saveSyncConfig(passcode: String, firebaseDbUrl: String, deviceName: String) {
         viewModelScope.launch {
             val id = repository.ensureDeviceId()
@@ -831,12 +845,82 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             WatchdogRuntimeHub.setVaultEntries(remoteList)
         }
         if (workersRes.isSuccess && accountsRes.isSuccess) {
-            val count = workersRes.getOrNull()?.size ?: 0
-            WatchdogRuntimeHub.setSyncStatusText("ซิงก์ล่าสุดแล้ว • $count เครื่องคลาวด์")
-            if (showFeedback) emitMessage("ซิงก์ข้อมูลจากห้องส่วนตัวสำเร็จ ($count เครื่องคลาวด์)")
+            val workers = workersRes.getOrNull().orEmpty()
+            WatchdogRuntimeHub.setSyncStatusText("ซิงก์ล่าสุดแล้ว • ${workers.size} เครื่องคลาวด์")
+            if (showFeedback) emitMessage("ซิงก์ข้อมูลจากห้องส่วนตัวสำเร็จ (${workers.size} เครื่องคลาวด์)")
+            if (s.deviceMode == DeviceMode.MASTER && s.autoSendOnRequest && workers.isNotEmpty()) {
+                autoFulfillRequestedWorkers(s, workers)
+            }
         } else if (showFeedback) {
             val err = workersRes.exceptionOrNull()?.message ?: accountsRes.exceptionOrNull()?.message ?: "unknown"
             emitMessage("ซิงก์ไม่สำเร็จ: $err")
+        }
+    }
+
+    private suspend fun autoFulfillRequestedWorkers(
+        s: WatchdogSettings,
+        workers: List<WorkerStatusSnapshot>
+    ) {
+        val now = System.currentTimeMillis()
+        val eligible = workers.filter { w ->
+            val isOnline = (now - w.updatedAtMs) < 45_000L
+            val lastSent = lastAutoFulfillByDevice[w.deviceId] ?: 0L
+            isOnline && w.requestedSlots > 0 && (now - lastSent) >= autoFulfillCooldownMs
+        }
+        if (eligible.isEmpty()) return
+
+        val currentEntries = repository.vaultEntriesFlow.first()
+        val readyPool = currentEntries.filter { it.category == VaultCategory.READY }.toMutableList()
+        if (readyPool.isEmpty()) return
+
+        val defaultPlace = s.defaultPlaceId.ifBlank {
+            accounts.value.firstOrNull { it.placeId.isNotBlank() }?.placeId.orEmpty()
+        }
+        val assignedUpdates = mutableMapOf<String, Pair<String, String>>() // entryId -> (deviceName, placeId)
+
+        for (worker in eligible) {
+            if (readyPool.isEmpty()) break
+            val takeCount = minOf(worker.requestedSlots, readyPool.size)
+            val batch = readyPool.take(takeCount).toList()
+            batch.forEach { readyPool.remove(it) }
+
+            var sent = 0
+            for (entry in batch) {
+                val effectivePlace = entry.placeId.ifBlank { defaultPlace }
+                val payload = entry.copy(
+                    placeId = effectivePlace,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+                if (FirebaseVaultClient.pushDeliveryEntry(s.firebaseDbUrl, s.syncPasscode, worker.deviceId, payload).isSuccess) {
+                    assignedUpdates[entry.id] = worker.deviceName to effectivePlace
+                    sent++
+                }
+            }
+            if (sent > 0) {
+                lastAutoFulfillByDevice[worker.deviceId] = now
+                WatchdogRuntimeHub.addLog("AUTO-SEND", "ส่งคุกกี้อัตโนมัติ $sent/${worker.requestedSlots} ใบ -> ${worker.deviceName}")
+                emitMessage("ส่งคุกกี้อัตโนมัติ $sent ใบ -> ${worker.deviceName} แล้ว")
+            }
+        }
+
+        if (assignedUpdates.isNotEmpty()) {
+            val stamp = System.currentTimeMillis()
+            val updatedEntries = currentEntries.map { item ->
+                val assign = assignedUpdates[item.id]
+                if (assign != null) {
+                    item.copy(
+                        category = VaultCategory.FARMING,
+                        assignedDevice = assign.first,
+                        placeId = assign.second.ifBlank { item.placeId },
+                        updatedAtMs = stamp
+                    )
+                } else item
+            }
+            repository.replaceVaultEntries(updatedEntries)
+            WatchdogRuntimeHub.setVaultEntries(updatedEntries)
+            updatedEntries.filter { it.id in assignedUpdates.keys }.forEach { moved ->
+                FirebaseVaultClient.upsertAccount(s.firebaseDbUrl, s.syncPasscode, moved)
+            }
         }
     }
 

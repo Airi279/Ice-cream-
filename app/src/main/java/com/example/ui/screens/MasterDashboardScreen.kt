@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -37,6 +38,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -67,6 +70,8 @@ import com.example.ui.theme.CyanContainer
 import com.example.ui.theme.CyanSecondary
 import com.example.ui.theme.EmeraldContainer
 import com.example.ui.theme.EmeraldPrimary
+import com.example.ui.theme.OnAccentDark
+import com.example.ui.theme.SurfaceSlateHigh
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
@@ -93,6 +98,7 @@ fun MasterDashboardScreen(
     onRemoteStartAll: (String, String) -> Unit,
     onRemoteStopAll: (String, String) -> Unit,
     onFulfillWorkerRequest: (WorkerStatusSnapshot) -> Unit,
+    onAutoSendChange: (Boolean) -> Unit,
     onGoToSettings: () -> Unit,
     onGoToVault: () -> Unit,
     modifier: Modifier = Modifier
@@ -258,6 +264,59 @@ fun MasterDashboardScreen(
                             .height(52.dp)
                             .testTag("master_deploy_all_free_button")
                     )
+
+                    // Auto-Send toggle when Cloud Workers request cookies
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (settings.autoSendOnRequest) EmeraldContainer.copy(alpha = 0.55f) else BgObsidian.copy(alpha = 0.45f),
+                        border = BorderStroke(
+                            1.dp,
+                            if (settings.autoSendOnRequest) EmeraldPrimary.copy(alpha = 0.5f) else WaffleBorder.copy(alpha = 0.3f)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onAutoSendChange(!settings.autoSendOnRequest) }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Text(
+                                    text = "ส่งคุกกี้อัตโนมัติตามคำขอเครื่องรอง",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = if (settings.autoSendOnRequest) EmeraldPrimary else TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (settings.autoSendOnRequest) {
+                                        "เปิดอยู่ • ขอ N ใบ ส่งให้ N ใบเองทันที (ลบคิวหลังรับ)"
+                                    } else {
+                                        "ปิดอยู่ • กดปุ่มส่งเองเมื่อต้องการ"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Switch(
+                                checked = settings.autoSendOnRequest,
+                                onCheckedChange = onAutoSendChange,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = OnAccentDark,
+                                    checkedTrackColor = EmeraldPrimary,
+                                    uncheckedThumbColor = TextMuted,
+                                    uncheckedTrackColor = SurfaceSlateHigh
+                                ),
+                                modifier = Modifier.testTag("master_auto_send_switch")
+                            )
+                        }
+                    }
 
                     // Remote Start / Stop All Cloud Clones
                     Row(

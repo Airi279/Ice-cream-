@@ -46,6 +46,7 @@ class AppPreferencesRepository(private val context: Context) {
         val DEFAULT_PLACE_ID = stringPreferencesKey("default_place_id")
         val DEFAULT_VIP_LINK = stringPreferencesKey("default_vip_link")
         val FOLLOW_MASTER = booleanPreferencesKey("follow_master")
+        val AUTO_SEND_ON_REQUEST = booleanPreferencesKey("auto_send_on_request")
         val LAST_APPLIED_REMOTE_CONFIG_MS = longPreferencesKey("last_applied_remote_config_ms")
         val CLONE_ACCOUNTS = stringPreferencesKey("clone_accounts_json")
         val VAULT_ENTRIES = stringPreferencesKey("vault_entries_json")
@@ -104,6 +105,7 @@ class AppPreferencesRepository(private val context: Context) {
             prefs[Keys.DEFAULT_PLACE_ID] = updated.defaultPlaceId.trim()
             prefs[Keys.DEFAULT_VIP_LINK] = updated.defaultVipLink.trim()
             prefs[Keys.FOLLOW_MASTER] = updated.followMaster
+            prefs[Keys.AUTO_SEND_ON_REQUEST] = updated.autoSendOnRequest
             prefs[Keys.LAST_APPLIED_REMOTE_CONFIG_MS] = updated.lastAppliedRemoteConfigMs
         }
     }
@@ -209,6 +211,7 @@ class AppPreferencesRepository(private val context: Context) {
             defaultPlaceId = prefs[Keys.DEFAULT_PLACE_ID] ?: "",
             defaultVipLink = prefs[Keys.DEFAULT_VIP_LINK] ?: "",
             followMaster = prefs[Keys.FOLLOW_MASTER] ?: true,
+            autoSendOnRequest = prefs[Keys.AUTO_SEND_ON_REQUEST] ?: true,
             lastAppliedRemoteConfigMs = prefs[Keys.LAST_APPLIED_REMOTE_CONFIG_MS] ?: 0L
         )
     }

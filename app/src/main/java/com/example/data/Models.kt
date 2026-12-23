@@ -77,7 +77,7 @@ data class VaultAccountEntry(
 ) {
     fun displayName(): String = when {
         username.isNotBlank() -> username
-        else -> "ID-${id.take(6)}"
+        else -> "ID-${id.takeLast(6)}"
     }
 
     fun toRawLine(): String = when {
@@ -178,6 +178,7 @@ data class WatchdogSettings(
     val defaultPlaceId: String = "",
     val defaultVipLink: String = "",
     val followMaster: Boolean = true,
+    val autoSendOnRequest: Boolean = true,
     val lastAppliedRemoteConfigMs: Long = 0L
 ) {
     val isSyncConfigured: Boolean

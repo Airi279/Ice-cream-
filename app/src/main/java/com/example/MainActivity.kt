@@ -328,6 +328,7 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
                             onRemoteStartAll = viewModel::remoteStartAll,
                             onRemoteStopAll = viewModel::remoteStopAll,
                             onFulfillWorkerRequest = viewModel::fulfillWorkerRequest,
+                            onAutoSendChange = viewModel::setAutoSendOnRequest,
                             onGoToSettings = { masterTab = MasterTab.SETTINGS },
                             onGoToVault = { masterTab = MasterTab.VAULT }
                         )
