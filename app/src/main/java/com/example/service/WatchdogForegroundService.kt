@@ -532,6 +532,12 @@ class WatchdogForegroundService : Service() {
             WatchdogRuntimeHub.addLog(pkg, "สลับคุกกี้ไม่สำเร็จ: ${injectRes.message}", isError = true)
             return
         }
+        AutoexecInstaller.ensureInstalledForPackage(
+            packageName = pkg,
+            autoLowGraphics = settings.autoLowGraphics,
+            autoMuteAudio = settings.autoMuteAudio,
+            customUserScript = settings.customUserScript
+        )
 
         val updatedAcc = account.copy(activeVaultEntryId = nextReady.id, savedCookie = nextReady.cookie)
         repository.updateActiveVaultBinding(pkg, nextReady.id, nextReady.cookie)
@@ -781,6 +787,12 @@ class WatchdogForegroundService : Service() {
             WatchdogRuntimeHub.addLog("REMOTE", "Inject ล้มเหลว: ${injectRes.message}", isError = true)
             return
         }
+        AutoexecInstaller.ensureInstalledForPackage(
+            packageName = targetAcc.packageName,
+            autoLowGraphics = settings.autoLowGraphics,
+            autoMuteAudio = settings.autoMuteAudio,
+            customUserScript = settings.customUserScript
+        )
 
         val effectivePlaceId = cmd.placeId.ifBlank { targetAcc.placeId }.ifBlank { settings.defaultPlaceId }
         val effectiveVip = cmd.vipLink.ifBlank { targetAcc.vipLink }.ifBlank { settings.defaultVipLink }
@@ -833,6 +845,12 @@ class WatchdogForegroundService : Service() {
             WatchdogRuntimeHub.addLog("DELIVERY", "ใส่คุกกี้ ${entry.displayName()} ไม่สำเร็จ: ${injectRes.message}", isError = true)
             return
         }
+        AutoexecInstaller.ensureInstalledForPackage(
+            packageName = targetAcc.packageName,
+            autoLowGraphics = settings.autoLowGraphics,
+            autoMuteAudio = settings.autoMuteAudio,
+            customUserScript = settings.customUserScript
+        )
 
         val effectivePlaceId = entry.placeId.ifBlank { targetAcc.placeId }.ifBlank { settings.defaultPlaceId }
         val effectiveVip = targetAcc.vipLink.ifBlank { settings.defaultVipLink }

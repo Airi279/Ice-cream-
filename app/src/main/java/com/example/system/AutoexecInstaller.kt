@@ -351,6 +351,74 @@ $optimizerBlock
         )
     }
 
+    /**
+     * Fast per-package check for freshly installed clones: once the app has been opened at least
+     * once and creates an Autoexecute/Autoexec folder inside Android/data/<packageName>, installs
+     * rejoin_heartbeat.lua (and optional custom script) if missing.
+     */
+    suspend fun ensureInstalledForPackage(
+        packageName: String,
+        autoLowGraphics: Boolean = true,
+        autoMuteAudio: Boolean = true,
+        customUserScript: String = ""
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!Regex("^[A-Za-z0-9._]+$").matches(packageName)) return@withContext false
+
+        val found = linkedMapOf<String, String>()
+        fun recordPath(raw: String) {
+            val normalized = normalizeStoragePath(raw)
+            if (normalized.startsWith("/storage/emulated/0/Android/data/$packageName/") &&
+                !normalized.contains("..")
+            ) {
+                found.putIfAbsent(normalized.lowercase(), normalized)
+            }
+        }
+
+        val probeCmd = listOf(
+            "for r in /storage/emulated/0/Android/data/$packageName /data/media/0/Android/data/$packageName; do",
+            "  [ -d \"\$r\" ] || continue",
+            "  for d in \\",
+            "    \"\$r\"/files/gloop/external/Autoexecute \\",
+            "    \"\$r\"/files/gloop/external/autoexecute \\",
+            "    \"\$r\"/files/gloop/external/Autoexec \\",
+            "    \"\$r\"/files/Delta/Autoexecute \\",
+            "    \"\$r\"/files/Autoexecute \\",
+            "    \"\$r\"/files/Autoexec \\",
+            "    \"\$r\"/files/*/Autoexecute \\",
+            "    \"\$r\"/files/*/Autoexec",
+            "  do",
+            "    [ -d \"\$d\" ] && echo \"\$d\"",
+            "  done",
+            "  [ -d \"\$r/files/gloop/external\" ] && echo \"\$r/files/gloop/external/Autoexecute\"",
+            "  find \"\$r\" -maxdepth 6 \\( -iname 'cache' -o -iname 'code_cache' -o -iname 'http' -o -iname 'content' -o -iname 'logs' -o -iname 'ota' -o -iname 'workspace' -o -iname 'scripts' -o -iname 'internals' \\) -prune -o -type d \\( -iname 'autoexecute' -o -iname 'autoexec' \\) -print 2>/dev/null | head -n 20",
+            "done 2>/dev/null"
+        ).joinToString("\n")
+
+        val res = RootHelper.runSuCommand(probeCmd, timeoutSec = 6L)
+        if (res.output.isNotBlank()) {
+            res.output.lineSequence().forEach { recordPath(it) }
+        }
+        if (found.isEmpty()) return@withContext false
+
+        val heartbeatContent = buildHeartbeatLuaScript(autoLowGraphics, autoMuteAudio)
+        val trimmedCustom = customUserScript.trim()
+        var wroteAny = false
+
+        for (dir in found.values) {
+            if (!fileExistsMaybeRoot(dir, SCRIPT_FILE_NAME)) {
+                if (writeScriptViaFile(dir, SCRIPT_FILE_NAME, heartbeatContent)) {
+                    wroteAny = true
+                }
+            }
+            if (trimmedCustom.isNotEmpty() && !fileExistsMaybeRoot(dir, CUSTOM_SCRIPT_FILE_NAME)) {
+                if (writeScriptViaFile(dir, CUSTOM_SCRIPT_FILE_NAME, "$trimmedCustom\n")) {
+                    wroteAny = true
+                }
+            }
+        }
+        wroteAny
+    }
+
     private fun writeScriptViaFile(folderPath: String, fileName: String, content: String): Boolean {
         val directOk = runCatching {
             val dir = File(folderPath)
