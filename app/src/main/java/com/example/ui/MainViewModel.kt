@@ -32,6 +32,7 @@ import com.example.system.FirebaseVaultClient
 import com.example.system.RobloxLauncher
 import com.example.system.RootHelper
 import java.util.UUID
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -44,6 +45,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -388,13 +390,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // --- Account & Cookie Manager Actions ---
 
     /**
-     * Scans com.roblox* clones AND automatically installs Autoexec scripts into detected executor folders.
+     * Scans Roblox & renamed clone apps AND automatically installs Autoexec scripts into detected executor folders.
      */
     fun scanRobloxClones(autoTriggered: Boolean = false) {
         viewModelScope.launch {
             if (!autoTriggered) _isBusy.value = true
             try {
-                val scanned = RobloxLauncher.scanInstalledClones(appContext)
+                val scanned = withContext(Dispatchers.IO) {
+                    RobloxLauncher.scanInstalledClones(appContext)
+                }
                 var addedCount = 0
                 val s = repository.settingsFlow.first()
                 if (scanned.isNotEmpty()) {
@@ -428,7 +432,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _autoexecFolders.value = installRes.updatedFolders
 
                 val cloneSummary = if (scanned.isEmpty()) {
-                    "ไม่พบแอป com.roblox ในเครื่อง"
+                    "ไม่พบแอป Roblox หรือตัวโคลนในเครื่อง"
                 } else if (addedCount > 0) {
                     "พบแอปโคลน ${scanned.size} ตัว (เพิ่มใหม่ $addedCount)"
                 } else {

@@ -3,6 +3,7 @@ package com.example.system
 import android.app.ActivityOptions
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Rect
 import android.net.Uri
@@ -16,19 +17,85 @@ object RobloxLauncher {
     private val DIGITS_ONLY_REGEX = Regex("""^\d+$""")
 
     /**
-     * Scans all installed applications whose packageName starts with "com.roblox".
+     * Scans all installed Roblox & renamed clone apps using 3 signals:
+     * 1) Apps handling the roblox:// deep-link scheme (catches renamed clones like free.hotdogdott1)
+     * 2) Non-system apps declaring an Activity under com.roblox.* (e.g. com.roblox.client.ActivityNativeMain)
+     * 3) Apps whose packageName starts with "com.roblox"
      */
     fun scanInstalledClones(context: Context): List<CloneAccount> {
         val pm = context.packageManager
-        val packages = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0L))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.getInstalledApplications(0)
+        val matchedPackages = linkedMapOf<String, ApplicationInfo>()
+
+        fun recordAppInfo(info: ApplicationInfo?) {
+            if (info == null) return
+            val pkg = info.packageName
+            if (pkg.isBlank() || pkg == context.packageName) return
+            matchedPackages.putIfAbsent(pkg, info)
         }
 
-        return packages
-            .filter { it.packageName.startsWith("com.roblox", ignoreCase = true) }
+        // 1) Apps supporting roblox:// deep links
+        val deepLinkIntent = Intent(Intent.ACTION_VIEW, Uri.parse("roblox://experiences/start"))
+        val resolveInfos = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(
+                    deepLinkIntent,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(deepLinkIntent, PackageManager.MATCH_ALL)
+            }
+        }.getOrDefault(emptyList())
+        for (ri in resolveInfos) {
+            recordAppInfo(ri.activityInfo?.applicationInfo)
+        }
+
+        // 2) & 3) Installed applications: com.roblox* package prefix OR com.roblox.* Activity class
+        val packages = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getInstalledApplications(0)
+            }
+        }.getOrDefault(emptyList())
+
+        for (appInfo in packages) {
+            val pkg = appInfo.packageName
+            if (pkg.isBlank() || pkg == context.packageName || matchedPackages.containsKey(pkg)) continue
+
+            // 3) Package name prefix
+            if (pkg.startsWith("com.roblox", ignoreCase = true)) {
+                recordAppInfo(appInfo)
+                continue
+            }
+
+            // 2) Check internal activities on non-system apps (catches renamed Roblox/Delta clones)
+            val isSystemApp = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
+                (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
+            if (isSystemApp) continue
+
+            val hasRobloxActivity = runCatching {
+                val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageInfo(
+                        pkg,
+                        PackageManager.PackageInfoFlags.of(PackageManager.GET_ACTIVITIES.toLong())
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageInfo(pkg, PackageManager.GET_ACTIVITIES)
+                }
+                pkgInfo.activities.orEmpty().any { activity ->
+                    activity.name.startsWith("com.roblox.", ignoreCase = true)
+                }
+            }.getOrDefault(false)
+
+            if (hasRobloxActivity) {
+                recordAppInfo(appInfo)
+            }
+        }
+
+        return matchedPackages.values
             .sortedBy { it.packageName.lowercase() }
             .map { appInfo ->
                 val label = runCatching { pm.getApplicationLabel(appInfo).toString() }
