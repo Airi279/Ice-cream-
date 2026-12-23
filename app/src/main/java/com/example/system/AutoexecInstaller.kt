@@ -24,6 +24,8 @@ object AutoexecInstaller {
         KnownExecutor(
             name = "Delta",
             paths = listOf(
+                "/storage/emulated/0/Delta/Autoexecute",
+                "/storage/emulated/0/Delta/autoexecute",
                 "/storage/emulated/0/Delta/Autoexec",
                 "/storage/emulated/0/Delta/autoexec"
             )
@@ -32,7 +34,9 @@ object AutoexecInstaller {
             name = "Codex",
             paths = listOf(
                 "/storage/emulated/0/Codex/Autoexec",
-                "/storage/emulated/0/Codex/autoexec"
+                "/storage/emulated/0/Codex/autoexec",
+                "/storage/emulated/0/Codex/Autoexecute",
+                "/storage/emulated/0/Codex/autoexecute"
             )
         ),
         KnownExecutor(
@@ -40,21 +44,27 @@ object AutoexecInstaller {
             paths = listOf(
                 "/storage/emulated/0/Arceus X/Autoexec",
                 "/storage/emulated/0/Arceus X/autoexec",
-                "/storage/emulated/0/ArceusX/Autoexec"
+                "/storage/emulated/0/Arceus X/Autoexecute",
+                "/storage/emulated/0/ArceusX/Autoexec",
+                "/storage/emulated/0/ArceusX/Autoexecute"
             )
         ),
         KnownExecutor(
             name = "Fluxus",
             paths = listOf(
                 "/storage/emulated/0/Fluxus/Autoexec",
-                "/storage/emulated/0/Fluxus/autoexec"
+                "/storage/emulated/0/Fluxus/autoexec",
+                "/storage/emulated/0/Fluxus/Autoexecute",
+                "/storage/emulated/0/Fluxus/autoexecute"
             )
         ),
         KnownExecutor(
             name = "Hydrogen",
             paths = listOf(
                 "/storage/emulated/0/Hydrogen/Autoexec",
-                "/storage/emulated/0/Hydrogen/autoexec"
+                "/storage/emulated/0/Hydrogen/autoexec",
+                "/storage/emulated/0/Hydrogen/Autoexecute",
+                "/storage/emulated/0/Hydrogen/autoexecute"
             )
         ),
         KnownExecutor(
@@ -62,7 +72,9 @@ object AutoexecInstaller {
             paths = listOf(
                 "/storage/emulated/0/VegaX/Autoexec",
                 "/storage/emulated/0/VegaX/autoexec",
-                "/storage/emulated/0/Vega X/Autoexec"
+                "/storage/emulated/0/VegaX/Autoexecute",
+                "/storage/emulated/0/Vega X/Autoexec",
+                "/storage/emulated/0/Vega X/Autoexecute"
             )
         )
     )
@@ -250,17 +262,23 @@ $optimizerBlock
             )
         }
 
-        // Also discover Autoexec folders inside /storage/emulated/0/Android/data/<pkg>/...
-        // (covers executors that store files in scoped app data on Android 11+)
-        val discoveredAndroidData = discoverAndroidDataAutoexecPaths()
-        for (path in discoveredAndroidData) {
-            if (result.any { it.path == path }) continue
+        // Discover ANY folder named Autoexecute / Autoexec (case-insensitive) across both
+        // /storage/emulated/0/Android/data/<pkg>/... and top-level storage, since parent/package names change often.
+        val discoveredPaths = discoverAutoexecPathsByName()
+        for (path in discoveredPaths) {
+            if (result.any { it.path.equals(path, ignoreCase = true) }) continue
             val scriptExists = fileExistsMaybeRoot(path, SCRIPT_FILE_NAME)
             val customExists = fileExistsMaybeRoot(path, CUSTOM_SCRIPT_FILE_NAME)
-            val pkgHint = path.substringAfter("/Android/data/", "").substringBefore("/")
+            val label = if (path.contains("/Android/data/")) {
+                val pkgHint = path.substringAfter("/Android/data/", "").substringBefore("/")
+                if (pkgHint.isNotBlank()) "Android/data ($pkgHint)" else "Android/data"
+            } else {
+                val parentName = File(path).parentFile?.name.orEmpty()
+                if (parentName.isNotBlank()) "พบอัตโนมัติ ($parentName)" else "พบอัตโนมัติ"
+            }
             result.add(
                 AutoexecFolderInfo(
-                    executorName = if (pkgHint.isNotBlank()) "Android/data ($pkgHint)" else "Android/data",
+                    executorName = label,
                     path = path,
                     exists = true,
                     scriptInstalled = scriptExists,
@@ -350,19 +368,87 @@ $optimizerBlock
         return writeScriptViaRoot(folderPath, fileName, content)
     }
 
-    private fun discoverAndroidDataAutoexecPaths(): List<String> {
-        val found = linkedSetOf<String>()
-        val probeCmd = """
-            find /storage/emulated/0/Android/data -maxdepth 4 -type d \( -iname 'autoexec' \) 2>/dev/null | head -n 25
-        """.trimIndent()
-        val res = RootHelper.runSuCommand(probeCmd, timeoutSec = 8L)
-        if (res.exitCode == 0 && res.output.isNotBlank()) {
-            res.output.lineSequence()
-                .map { it.trim() }
-                .filter { it.startsWith("/storage/emulated/0/Android/data/") && !it.contains("..") }
-                .forEach { found.add(it) }
+    private fun normalizeStoragePath(rawPath: String): String {
+        val trimmed = rawPath.trim().trimEnd('/')
+        return if (trimmed.startsWith("/data/media/0/")) {
+            "/storage/emulated/0/" + trimmed.removePrefix("/data/media/0/")
+        } else {
+            trimmed
         }
-        return found.toList()
+    }
+
+    private fun toDataMediaMirror(path: String): String? {
+        return if (path.startsWith("/storage/emulated/0/")) {
+            "/data/media/0/" + path.removePrefix("/storage/emulated/0/")
+        } else {
+            null
+        }
+    }
+
+    private fun discoverAutoexecPathsByName(): List<String> {
+        val found = linkedMapOf<String, String>() // lowercase -> canonical path
+        fun recordPath(raw: String) {
+            val normalized = normalizeStoragePath(raw)
+            if (normalized.startsWith("/storage/emulated/0/") &&
+                !normalized.startsWith("/storage/emulated/0/Android/obb/") &&
+                !normalized.contains("..")
+            ) {
+                found.putIfAbsent(normalized.lowercase(), normalized)
+            }
+        }
+
+        // 1) Fast direct glob probes for known scoped-storage layouts
+        val probeCmd = listOf(
+            "for r in /storage/emulated/0/Android/data /data/media/0/Android/data; do",
+            "  for d in \\",
+            "    \"\$r\"/*/files/gloop/external/Autoexecute \\",
+            "    \"\$r\"/*/files/gloop/external/autoexecute \\",
+            "    \"\$r\"/*/files/gloop/external/Autoexec \\",
+            "    \"\$r\"/*/files/gloop/external/autoexec \\",
+            "    \"\$r\"/*/files/Delta/Autoexecute \\",
+            "    \"\$r\"/*/files/Delta/autoexecute \\",
+            "    \"\$r\"/*/files/Delta/Autoexec \\",
+            "    \"\$r\"/*/files/Autoexecute \\",
+            "    \"\$r\"/*/files/autoexecute \\",
+            "    \"\$r\"/*/files/Autoexec \\",
+            "    \"\$r\"/*/files/autoexec \\",
+            "    \"\$r\"/*/files/*/Autoexecute \\",
+            "    \"\$r\"/*/files/*/Autoexec",
+            "  do",
+            "    [ -d \"\$d\" ] && echo \"\$d\"",
+            "  done",
+            "  for ext in \"\$r\"/*/files/gloop/external; do",
+            "    [ -d \"\$ext\" ] && echo \"\$ext/Autoexecute\"",
+            "  done",
+            "done 2>/dev/null | head -n 200"
+        ).joinToString("\n")
+
+        val fastRes = RootHelper.runSuCommand(probeCmd, timeoutSec = 8L)
+        if (fastRes.output.isNotBlank()) {
+            fastRes.output.lineSequence().forEach { recordPath(it) }
+        }
+
+        // 2) Always search by folder name ('autoexecute' / 'autoexec', case-insensitive) inside Android/data
+        //    so renamed parent/package/executor folders are still found (maxdepth 7, cache folders pruned).
+        val androidDataFindCmd = "find /storage/emulated/0/Android/data -maxdepth 7 " +
+            "\\( -iname 'cache' -o -iname 'code_cache' -o -iname 'http' -o -iname 'content' -o -iname 'logs' -o -iname 'ota' -o -iname 'workspace' -o -iname 'scripts' -o -iname 'internals' -o -iname 'thumbnails' -o -iname 'shaders' -o -iname 'textures' \\) -prune -o " +
+            "-type d \\( -iname 'autoexecute' -o -iname 'autoexec' \\) -print 2>/dev/null | head -n 200"
+        val androidDataRes = RootHelper.runSuCommand(androidDataFindCmd, timeoutSec = 10L)
+        if (androidDataRes.output.isNotBlank()) {
+            androidDataRes.output.lineSequence().forEach { recordPath(it) }
+        }
+
+        // 3) Also search top-level /storage/emulated/0 (maxdepth 4) by folder name, skipping Android & media folders
+        //    so renamed executor folders outside Android/data are found automatically too.
+        val externalFindCmd = "find /storage/emulated/0 -maxdepth 4 " +
+            "\\( -path '/storage/emulated/0/Android' -o -iname 'DCIM' -o -iname 'Pictures' -o -iname 'Movies' -o -iname 'Music' -o -iname 'Download' -o -iname 'Documents' -o -iname 'Alarms' -o -iname 'Notifications' -o -iname 'Ringtones' -o -iname 'Podcasts' -o -iname 'Audiobooks' -o -iname 'Recordings' -o -iname '.thumbnails' -o -iname 'workspace' -o -iname 'scripts' -o -iname 'internals' \\) -prune -o " +
+            "-type d \\( -iname 'autoexecute' -o -iname 'autoexec' \\) -print 2>/dev/null | head -n 100"
+        val externalRes = RootHelper.runSuCommand(externalFindCmd, timeoutSec = 8L)
+        if (externalRes.output.isNotBlank()) {
+            externalRes.output.lineSequence().forEach { recordPath(it) }
+        }
+
+        return found.values.toList()
     }
 
     private fun fileExistsMaybeRoot(folderPath: String, fileName: String): Boolean {
@@ -371,9 +457,14 @@ $optimizerBlock
             f.exists() && f.length() > 0L
         }.getOrDefault(false)
         if (direct) return true
-        val safePath = "$folderPath/$fileName".replace("'", "'\"'\"'")
-        val res = RootHelper.runSuCommand("[ -s '$safePath' ] && echo OK || echo NO", timeoutSec = 4L)
-        return res.output.contains("OK")
+
+        val candidates = listOfNotNull(folderPath, toDataMediaMirror(folderPath))
+        for (dir in candidates) {
+            val safePath = "$dir/$fileName".replace("'", "'\"'\"'")
+            val res = RootHelper.runSuCommand("[ -s '$safePath' ] && echo OK || echo NO", timeoutSec = 4L)
+            if (res.output.contains("OK")) return true
+        }
+        return false
     }
 
     private fun writeScriptViaRoot(folderPath: String, fileName: String, content: String): Boolean {
@@ -383,14 +474,19 @@ $optimizerBlock
             }
         }.getOrNull() ?: return false
         return try {
-            val qDir = "'${folderPath.replace("'", "'\"'\"'")}'"
-            val qDst = "'${"$folderPath/$fileName".replace("'", "'\"'\"'")}'"
             val qSrc = "'${tmpFile.absolutePath.replace("'", "'\"'\"'")}'"
-            val res = RootHelper.runSuCommand(
-                "mkdir -p $qDir && cp -f $qSrc $qDst && chmod 644 $qDst",
-                timeoutSec = 8L
-            )
-            res.exitCode == 0
+            val candidates = listOfNotNull(folderPath, toDataMediaMirror(folderPath))
+            for (dir in candidates) {
+                val qDir = "'${dir.replace("'", "'\"'\"'")}'"
+                val qDst = "'${"$dir/$fileName".replace("'", "'\"'\"'")}'"
+                val cmd = "mkdir -p $qDir && cp -f $qSrc $qDst && " +
+                    "OWNER=\$(stat -c '%u:%g' $qDir 2>/dev/null); " +
+                    "if [ -n \"\$OWNER\" ]; then chown \"\$OWNER\" $qDst 2>/dev/null; fi; " +
+                    "chmod 664 $qDst"
+                val res = RootHelper.runSuCommand(cmd, timeoutSec = 8L)
+                if (res.exitCode == 0) return true
+            }
+            false
         } finally {
             runCatching { tmpFile.delete() }
         }
