@@ -83,6 +83,7 @@ import com.example.data.DeviceMode
 import com.example.data.WatchdogSettings
 import com.example.system.AutoexecInstaller
 import com.example.ui.components.CaramelPillButton
+import com.example.ui.components.FolderInspectorDialog
 import com.example.ui.components.MeltingChocolateDripHeader
 import com.example.ui.components.SundaeCard
 import com.example.ui.theme.AmberContainer
@@ -140,6 +141,7 @@ fun SettingsScreen(
 ) {
     var showAddPathDialog by remember { mutableStateOf(false) }
     var showLuaPreviewDialog by remember { mutableStateOf(false) }
+    var showFolderInspector by remember { mutableStateOf(false) }
     var customScriptDraft by remember(settings.customUserScript) {
         mutableStateOf(settings.customUserScript)
     }
@@ -461,6 +463,28 @@ fun SettingsScreen(
                         )
                     }
 
+                    OutlinedButton(
+                        onClick = { showFolderInspector = true },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("folder_inspector_button"),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, WaffleBorder.copy(alpha = 0.6f))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.FolderOpen,
+                            contentDescription = null,
+                            tint = AmberWarning,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "ส่องโครงสร้างโฟลเดอร์ (คัดลอกรายงานได้)",
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+
                     // Active Executor Folder List ONLY (hide unused executors)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -697,6 +721,13 @@ fun SettingsScreen(
             code = previewCode,
             onDismiss = { showLuaPreviewDialog = false },
             onCopy = onCopyLuaScript
+        )
+    }
+
+    if (showFolderInspector) {
+        FolderInspectorDialog(
+            initialFolders = activeFolders,
+            onDismiss = { showFolderInspector = false }
         )
     }
 }
