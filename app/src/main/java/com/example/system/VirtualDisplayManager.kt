@@ -1,0 +1,273 @@
+package com.example.system
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.view.MotionEvent
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.nio.charset.StandardCharsets
+
+/**
+ * Client wrapper communicating over loopback (127.0.0.1) with [RootVirtualDisplayDaemon].
+ */
+object VirtualDisplayManager {
+
+    const val DEFAULT_WIDTH = 640
+    const val DEFAULT_HEIGHT = 360
+    const val DEFAULT_DPI = 160
+    private const val PORT = RootVirtualDisplayDaemon.DEFAULT_PORT
+    private const val EXPECTED_PROTO = RootVirtualDisplayDaemon.PROTOCOL_VERSION
+
+    private val daemonMutex = Mutex()
+
+    @Volatile
+    var activeViewerPackage: String? = null
+
+    @Volatile
+    private var authToken: String = ""
+
+    private fun getOrCreateToken(context: Context?): String {
+        authToken.takeIf { it.isNotEmpty() }?.let { return it }
+        if (context != null) {
+            val file = java.io.File(context.filesDir, "vdisp.token")
+            val existing = runCatching {
+                if (file.exists()) file.readText().trim() else ""
+            }.getOrDefault("")
+            if (existing.length >= 32) {
+                authToken = existing
+                return existing
+            }
+            val bytes = ByteArray(16)
+            java.security.SecureRandom().nextBytes(bytes)
+            val generated = bytes.joinToString("") { "%02x".format(it) }
+            runCatching {
+                file.writeText(generated)
+                file.setReadable(true, true)
+                file.setWritable(true, true)
+            }
+            authToken = generated
+            return generated
+        }
+        return authToken
+    }
+
+    private fun sanitizeKey(packageName: String): String =
+        packageName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+
+    private fun formatAuthCmd(cmd: String): String {
+        val tok = authToken
+        return if (tok.isNotEmpty()) "AUTH $tok $cmd" else cmd
+    }
+
+    private fun isHealthyPong(reply: String?): Boolean {
+        if (reply == null) return false
+        return reply.startsWith("PONG $EXPECTED_PROTO ") && reply.contains("AUTH_OK")
+    }
+
+    suspend fun ping(): Boolean = withContext(Dispatchers.IO) {
+        isHealthyPong(sendRawLine(formatAuthCmd("PING")))
+    }
+
+    suspend fun ensureDaemonRunning(context: Context): Result<Unit> = daemonMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val token = getOrCreateToken(context)
+            val pingReply = sendRawLine(formatAuthCmd("PING"))
+            if (isHealthyPong(pingReply)) {
+                return@withContext Result.success(Unit)
+            }
+
+            // If an outdated APK daemon or mismatched-token daemon is still alive, terminate it first
+            if (pingReply != null && pingReply.startsWith("PONG")) {
+                sendRawLine(formatAuthCmd("SHUTDOWN"))
+                RootHelper.runSuCommand("pkill -f RootVirtualDisplayDaemon 2>/dev/null || true", timeoutSec = 3L)
+                delay(250L)
+            }
+
+            val apkPath = context.applicationInfo.sourceDir
+            val qApk = "'" + apkPath.replace("'", "'\"'\"'") + "'"
+            val qTok = "'" + token.replace("'", "'\"'\"'") + "'"
+            val daemonClass = RootVirtualDisplayDaemon::class.java.name
+            val appProc = if (java.io.File("/system/bin/app_process64").exists()) {
+                "/system/bin/app_process64"
+            } else {
+                "/system/bin/app_process"
+            }
+            val startCmd = "ICE_VDISP_TOKEN=$qTok CLASSPATH=$qApk nohup $appProc /system/bin $daemonClass $PORT >/data/local/tmp/ice_vdisp.log 2>&1 &"
+            val res = RootHelper.runSuCommand(startCmd, timeoutSec = 5L)
+            if (res.exitCode != 0) {
+                return@withContext Result.failure(
+                    IllegalStateException("เริ่มตัวช่วย Virtual Display ไม่สำเร็จ (exit ${res.exitCode})")
+                )
+            }
+            repeat(15) {
+                delay(200L)
+                if (isHealthyPong(sendRawLine(formatAuthCmd("PING")))) {
+                    return@withContext Result.success(Unit)
+                }
+            }
+            val logHint = RootHelper.runSuCommand("tail -n 3 /data/local/tmp/ice_vdisp.log 2>/dev/null", timeoutSec = 2L)
+                .output.trim().take(120)
+            Result.failure(
+                IllegalStateException(
+                    "ตัวช่วย Virtual Display ไม่ตอบสนอง" + if (logHint.isNotBlank()) " ($logHint)" else ""
+                )
+            )
+        }
+    }
+
+    suspend fun createOrGetDisplay(
+        context: Context,
+        packageName: String,
+        width: Int = DEFAULT_WIDTH,
+        height: Int = DEFAULT_HEIGHT,
+        dpi: Int = DEFAULT_DPI
+    ): Result<Int> {
+        val ready = ensureDaemonRunning(context)
+        if (ready.isFailure) return Result.failure(ready.exceptionOrNull()!!)
+        return withContext(Dispatchers.IO) {
+            val key = sanitizeKey(packageName)
+            val reply = sendLine("CREATE $key $width $height $dpi")
+                ?: return@withContext Result.failure(IllegalStateException("เชื่อมต่อตัวช่วย Virtual Display ไม่ได้"))
+            if (reply.startsWith("OK ")) {
+                val id = reply.removePrefix("OK ").trim().toIntOrNull()
+                if (id != null && id > 0) return@withContext Result.success(id)
+            }
+            Result.failure(IllegalStateException("สร้าง Virtual Display ไม่ผ่าน: $reply"))
+        }
+    }
+
+    suspend fun destroyDisplay(packageName: String) = withContext(Dispatchers.IO) {
+        val key = sanitizeKey(packageName)
+        sendLine("DESTROY $key")
+        Unit
+    }
+
+    suspend fun destroyAllDisplays() = withContext(Dispatchers.IO) {
+        sendLine("DESTROY_ALL")
+        sendLine("SHUTDOWN")
+        Unit
+    }
+
+    suspend fun fetchFrame(packageName: String, quality: Int = 65): Bitmap? = withContext(Dispatchers.IO) {
+        val key = sanitizeKey(packageName)
+        try {
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress("127.0.0.1", PORT), 1200)
+                sock.soTimeout = 2500
+                val out = DataOutputStream(BufferedOutputStream(sock.getOutputStream()))
+                val input = DataInputStream(BufferedInputStream(sock.getInputStream()))
+                val cmd = formatAuthCmd("FRAME $key $quality")
+                out.write("$cmd\n".toByteArray(StandardCharsets.UTF_8))
+                out.flush()
+                val header = readLineAscii(input) ?: return@withContext null
+                if (!header.startsWith("FRAME ")) return@withContext null
+                val len = header.removePrefix("FRAME ").trim().toIntOrNull() ?: return@withContext null
+                if (len <= 0 || len > 5 * 1024 * 1024) return@withContext null
+                val bytes = ByteArray(len)
+                input.readFully(bytes)
+                BitmapFactory.decodeByteArray(bytes, 0, len)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    suspend fun sendTouch(
+        packageName: String,
+        action: Int,
+        normX: Float,
+        normY: Float,
+        downTimeMs: Long,
+        width: Int = DEFAULT_WIDTH,
+        height: Int = DEFAULT_HEIGHT
+    ): Boolean = withContext(Dispatchers.IO) {
+        val key = sanitizeKey(packageName)
+        val x = (normX.coerceIn(0f, 1f) * width)
+        val y = (normY.coerceIn(0f, 1f) * height)
+        val reply = sendLine("TOUCH $key $action $x $y $downTimeMs")
+        reply == "OK" || reply == "FALLBACK"
+    }
+
+    suspend fun sendTap(
+        packageName: String,
+        normX: Float,
+        normY: Float,
+        width: Int = DEFAULT_WIDTH,
+        height: Int = DEFAULT_HEIGHT
+    ): Boolean = withContext(Dispatchers.IO) {
+        val now = android.os.SystemClock.uptimeMillis()
+        val okDown = sendTouch(packageName, MotionEvent.ACTION_DOWN, normX, normY, now, width, height)
+        delay(35L)
+        val okUp = sendTouch(packageName, MotionEvent.ACTION_UP, normX, normY, now, width, height)
+        okDown || okUp
+    }
+
+    suspend fun sendSwipe(
+        packageName: String,
+        normX1: Float,
+        normY1: Float,
+        normX2: Float,
+        normY2: Float,
+        durationMs: Int = 220,
+        width: Int = DEFAULT_WIDTH,
+        height: Int = DEFAULT_HEIGHT
+    ): Boolean = withContext(Dispatchers.IO) {
+        val key = sanitizeKey(packageName)
+        val x1 = (normX1.coerceIn(0f, 1f) * width).toInt()
+        val y1 = (normY1.coerceIn(0f, 1f) * height).toInt()
+        val x2 = (normX2.coerceIn(0f, 1f) * width).toInt()
+        val y2 = (normY2.coerceIn(0f, 1f) * height).toInt()
+        sendLine("SWIPE $key $x1 $y1 $x2 $y2 $durationMs")?.startsWith("OK") == true
+    }
+
+    suspend fun sendKey(packageName: String, keyCode: Int): Boolean = withContext(Dispatchers.IO) {
+        val key = sanitizeKey(packageName)
+        sendLine("KEY $key $keyCode")?.startsWith("OK") == true
+    }
+
+    suspend fun sendText(packageName: String, text: String): Boolean = withContext(Dispatchers.IO) {
+        val clean = text.replace("\n", " ").replace("\r", "").trim()
+        if (clean.isEmpty()) return@withContext false
+        val key = sanitizeKey(packageName)
+        sendLine("TEXT $key $clean")?.startsWith("OK") == true
+    }
+
+    private fun sendLine(cmd: String): String? = sendRawLine(formatAuthCmd(cmd))
+
+    private fun sendRawLine(cmd: String): String? = try {
+        Socket().use { sock ->
+            sock.connect(InetSocketAddress("127.0.0.1", PORT), 1200)
+            sock.soTimeout = 3500
+            val out = DataOutputStream(BufferedOutputStream(sock.getOutputStream()))
+            val input = DataInputStream(BufferedInputStream(sock.getInputStream()))
+            out.write((cmd + "\n").toByteArray(StandardCharsets.UTF_8))
+            out.flush()
+            readLineAscii(input)
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun readLineAscii(input: DataInputStream): String? {
+        val baos = ByteArrayOutputStream(128)
+        while (true) {
+            val b = input.read()
+            if (b == -1) return if (baos.size() == 0) null else baos.toString("UTF-8")
+            if (b == '\n'.code) break
+            if (b != '\r'.code) baos.write(b)
+            if (baos.size() > 4096) break
+        }
+        return baos.toString("UTF-8")
+    }
+}

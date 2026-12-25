@@ -36,7 +36,6 @@ enum class VaultCategory(val key: String, val label: String) {
 enum class CloneStatus {
     IN_GAME,
     WAITING,
-    KEY_REQUIRED,
     NEED_VERIFY,
     DISCONNECTED
 }
@@ -126,6 +125,7 @@ data class RemoteCommand(
     companion object {
         const val ACTION_DEPLOY_ENTRY = "DEPLOY_ENTRY"
         const val ACTION_REMOTE_LOGOUT = "REMOTE_LOGOUT"
+        const val ACTION_REMOTE_LOGOUT_ALL = "REMOTE_LOGOUT_ALL"
         const val ACTION_START_ALL = "START_ALL"
         const val ACTION_STOP_ALL = "STOP_ALL"
     }
@@ -144,6 +144,24 @@ data class CloneRuntimeState(
     val rejoinCount: Int = 0
 )
 
+data class SystemStatsSnapshot(
+    val cpuPercent: Int? = null,
+    val cpuCores: Int = Runtime.getRuntime().availableProcessors().coerceAtLeast(1),
+    val ramPercent: Int? = null,
+    val ramFreeMb: Long? = null,
+    val ramTotalMb: Long? = null,
+    val tempCelsius: Float? = null,
+    val updatedAtMs: Long = 0L
+)
+
+data class CloneResourceMetrics(
+    val packageName: String,
+    val pid: Int? = null,
+    val cpuPercent: Float? = null,
+    val ramMb: Int? = null,
+    val updatedAtMs: Long = 0L
+)
+
 data class RemoteCloudConfig(
     val checkIntervalSec: Int = 10,
     val disconnectTimeoutSec: Int = 90,
@@ -151,6 +169,24 @@ data class RemoteCloudConfig(
     val autoTileWindows: Boolean = true,
     val autoLowGraphics: Boolean = true,
     val autoMuteAudio: Boolean = true,
+    val ultraLowMode: Boolean = true,
+    val optDisable3dRender: Boolean = true,
+    val optFpsCapEnabled: Boolean = true,
+    val optFpsCapValue: Int = 5,
+    val optPotatoMode: Boolean = true,
+    val optPeriodicGc: Boolean = true,
+    val optClearCache: Boolean = true,
+    val optDisableAnimations: Boolean = true,
+    val optScaleDisplay: Boolean = false,
+    val optDisplayDpi: Int = 400,
+    val optLightWatchdog: Boolean = true,
+    val optStripTexturesAndClothing: Boolean = true,
+    val optStripWorldLighting: Boolean = true,
+    val optDisableOverlayPulse: Boolean = true,
+    val optSlowOverlayStats: Boolean = true,
+    val optSlowHeartbeat: Boolean = true,
+    val optLockRefreshRate: Boolean = true,
+    val optHideCoreGuiAndReassert3d: Boolean = true,
     val customUserScript: String = "",
     val defaultPlaceId: String = "",
     val defaultVipLink: String = "",
@@ -165,14 +201,33 @@ data class WatchdogSettings(
     val customAutoexecPaths: List<String> = emptyList(),
     val safTreeUris: List<String> = emptyList(),
     val copyFormat: CookieCopyFormat = CookieCopyFormat.COOKIE_ONLY,
-    val enableOverlay: Boolean = true,
+    val enableOverlay: Boolean = false,
     val autoTileWindows: Boolean = true,
+    val useVirtualDisplays: Boolean = true,
     val autoLowGraphics: Boolean = true,
     val autoMuteAudio: Boolean = true,
+    val ultraLowMode: Boolean = false,
+    val optDisable3dRender: Boolean = false,
+    val optFpsCapEnabled: Boolean = false,
+    val optFpsCapValue: Int = 5,
+    val optPotatoMode: Boolean = false,
+    val optPeriodicGc: Boolean = false,
+    val optClearCache: Boolean = false,
+    val optDisableAnimations: Boolean = false,
+    val optScaleDisplay: Boolean = false,
+    val optDisplayDpi: Int = 400,
+    val optLightWatchdog: Boolean = false,
+    val optStripTexturesAndClothing: Boolean = false,
+    val optStripWorldLighting: Boolean = false,
+    val optDisableOverlayPulse: Boolean = false,
+    val optSlowOverlayStats: Boolean = false,
+    val optSlowHeartbeat: Boolean = false,
+    val optLockRefreshRate: Boolean = false,
+    val optHideCoreGuiAndReassert3d: Boolean = false,
     val customUserScript: String = "",
     val deviceMode: DeviceMode = DeviceMode.WORKER,
     val syncPasscode: String = "",
-    val firebaseDbUrl: String = "",
+    val firebaseDbUrl: String = DEFAULT_FIREBASE_DB_URL,
     val deviceName: String = "Cloud-01",
     val deviceId: String = "",
     val defaultPlaceId: String = "",
@@ -183,6 +238,10 @@ data class WatchdogSettings(
 ) {
     val isSyncConfigured: Boolean
         get() = syncPasscode.trim().length >= 3 && firebaseDbUrl.trim().startsWith("https://")
+
+    companion object {
+        const val DEFAULT_FIREBASE_DB_URL = "https://airi-47eca-default-rtdb.firebaseio.com"
+    }
 }
 
 data class AutoexecFolderInfo(

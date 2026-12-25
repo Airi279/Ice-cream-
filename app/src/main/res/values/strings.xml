@@ -45,7 +45,7 @@
     <string name="btn_grant_overlay">อนุญาตแสดงหน้าต่างลอย (Overlay)</string>
     <string name="btn_pick_folder_saf">เลือกโฟลเดอร์เพิ่มผ่าน SAF</string>
     <string name="btn_install_autoexec">ติดตั้งสคริปต์ Autoexec อัตโนมัติ</string>
-    <string name="btn_preview_script">ดูตัวอย่างโค้ด Lua</string>
+    <string name="btn_preview_script">ดูตัวอย่างโค้ดสคริปต์</string>
 
     <!-- Accounts Screen -->
     <string name="btn_scan_clones">สแกนหาแอปโคลน + ใส่สคริปต์ออโต้</string>

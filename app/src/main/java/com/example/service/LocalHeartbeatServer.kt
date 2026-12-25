@@ -20,11 +20,12 @@ import java.net.Socket
 
 /**
  * Strictly local loopback HTTP server bound exclusively to 127.0.0.1:8080.
- * Receives JSON heartbeats from rejoin_heartbeat.lua without sending any data off-device.
+ * Receives heartbeats from rejoin_heartbeat.txt via POST JSON or GET query without leaving the device.
  */
 class LocalHeartbeatServer(
     private val port: Int = DEFAULT_PORT,
     private val onHeartbeat: (HeartbeatPayload) -> Unit,
+    private val onDisconnect: (HeartbeatPayload) -> Unit = {},
     private val onLog: (String, Boolean) -> Unit
 ) {
     companion object {
@@ -94,9 +95,12 @@ class LocalHeartbeatServer(
                 val requestLine = readAsciiLine(input) ?: return
                 val parts = requestLine.split(" ")
                 val method = parts.getOrNull(0)?.uppercase() ?: ""
-                val path = parts.getOrNull(1)?.substringBefore("?") ?: "/"
+                val rawTarget = parts.getOrNull(1) ?: "/"
+                val path = rawTarget.substringBefore("?")
+                val queryString = rawTarget.substringAfter("?", "")
 
                 var contentLength = 0
+                var isChunked = false
                 while (true) {
                     val headerLine = readAsciiLine(input) ?: break
                     if (headerLine.isEmpty()) break
@@ -106,6 +110,8 @@ class LocalHeartbeatServer(
                         val value = headerLine.substring(colonIdx + 1).trim()
                         if (name == "content-length") {
                             contentLength = value.toIntOrNull()?.coerceIn(0, MAX_BODY_BYTES) ?: 0
+                        } else if (name == "transfer-encoding" && value.lowercase().contains("chunked")) {
+                            isChunked = true
                         }
                     }
                 }
@@ -120,12 +126,54 @@ class LocalHeartbeatServer(
                         )
                     }
 
+                    method == "GET" && path == "/heartbeat" -> {
+                        val payload = parseHeartbeatQuery(queryString)
+                        if (payload != null) {
+                            onHeartbeat(payload)
+                            writeResponse(output, 200, "OK", """{"ok":true}""")
+                        } else {
+                            onLog("รับ GET /heartbeat แต่ข้อมูลไม่ครบ: $queryString", true)
+                            writeResponse(output, 400, "Bad Request", """{"ok":false,"error":"invalid_query"}""")
+                        }
+                    }
+
                     method == "POST" && path == "/heartbeat" -> {
-                        val bodyBytes = readFixedBytes(input, contentLength)
+                        val bodyBytes = if (isChunked) {
+                            readChunkedBytes(input, MAX_BODY_BYTES)
+                        } else {
+                            readFixedBytes(input, contentLength)
+                        }
                         val bodyText = bodyBytes.toString(Charsets.UTF_8).trim()
                         val payload = parseHeartbeatJson(bodyText)
                         if (payload != null) {
                             onHeartbeat(payload)
+                            writeResponse(output, 200, "OK", """{"ok":true}""")
+                        } else {
+                            onLog("รับ POST /heartbeat แต่ JSON ไม่ถูกต้อง (${bodyText.take(80)})", true)
+                            writeResponse(output, 400, "Bad Request", """{"ok":false,"error":"invalid_json"}""")
+                        }
+                    }
+
+                    method == "GET" && path == "/disconnect" -> {
+                        val payload = parseHeartbeatQuery(queryString)
+                        if (payload != null) {
+                            onDisconnect(payload)
+                            writeResponse(output, 200, "OK", """{"ok":true}""")
+                        } else {
+                            writeResponse(output, 400, "Bad Request", """{"ok":false,"error":"invalid_query"}""")
+                        }
+                    }
+
+                    method == "POST" && path == "/disconnect" -> {
+                        val bodyBytes = if (isChunked) {
+                            readChunkedBytes(input, MAX_BODY_BYTES)
+                        } else {
+                            readFixedBytes(input, contentLength)
+                        }
+                        val bodyText = bodyBytes.toString(Charsets.UTF_8).trim()
+                        val payload = parseHeartbeatJson(bodyText)
+                        if (payload != null) {
+                            onDisconnect(payload)
                             writeResponse(output, 200, "OK", """{"ok":true}""")
                         } else {
                             writeResponse(output, 400, "Bad Request", """{"ok":false,"error":"invalid_json"}""")
@@ -140,19 +188,64 @@ class LocalHeartbeatServer(
         }
     }
 
+    private fun parseHeartbeatQuery(query: String): HeartbeatPayload? {
+        if (query.isBlank()) return null
+        val params = mutableMapOf<String, String>()
+        for (pair in query.split("&")) {
+            val eq = pair.indexOf('=')
+            if (eq <= 0) continue
+            val k = pair.substring(0, eq).trim()
+            val v = runCatching {
+                java.net.URLDecoder.decode(pair.substring(eq + 1), Charsets.UTF_8.name())
+            }.getOrDefault(pair.substring(eq + 1)).trim()
+            params[k] = v
+        }
+        val pkg = params["packageName"].orEmpty()
+        val username = params["username"].orEmpty()
+        val userId = params["userId"].orEmpty()
+        if (pkg.isBlank() && username.isBlank() && userId.isBlank()) return null
+        return HeartbeatPayload(
+            packageName = pkg,
+            username = username,
+            userId = userId,
+            placeId = params["placeId"].orEmpty(),
+            jobId = params["jobId"].orEmpty(),
+            receivedAtMs = System.currentTimeMillis()
+        )
+    }
+
     private fun parseHeartbeatJson(raw: String): HeartbeatPayload? {
         if (raw.isEmpty()) return null
         return runCatching {
             val json = JSONObject(raw)
+            val pkg = json.optString("packageName", "").trim()
+            val username = json.optString("username", "").trim()
+            val userId = json.optString("userId", "").trim()
+            if (pkg.isBlank() && username.isBlank() && userId.isBlank()) return null
             HeartbeatPayload(
-                packageName = json.optString("packageName", "").trim(),
-                username = json.optString("username", "").trim(),
-                userId = json.optString("userId", "").trim(),
+                packageName = pkg,
+                username = username,
+                userId = userId,
                 placeId = json.optString("placeId", "").trim(),
                 jobId = json.optString("jobId", "").trim(),
                 receivedAtMs = System.currentTimeMillis()
             )
         }.getOrNull()
+    }
+
+    private fun readChunkedBytes(input: BufferedInputStream, maxBytes: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        while (out.size() < maxBytes) {
+            val sizeLine = readAsciiLine(input)?.trim()?.substringBefore(";") ?: break
+            val chunkSize = sizeLine.toIntOrNull(16) ?: break
+            if (chunkSize <= 0) break
+            val allowed = minOf(chunkSize, maxBytes - out.size())
+            val chunk = readFixedBytes(input, allowed)
+            out.write(chunk)
+            // Skip trailing CRLF after chunk data
+            readAsciiLine(input)
+        }
+        return out.toByteArray()
     }
 
     private fun readAsciiLine(input: BufferedInputStream): String? {

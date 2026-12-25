@@ -151,28 +151,85 @@ object RobloxLauncher {
 
     /**
      * Launches strictly the target clone package using setPackage(packageName).
+     * When displayId > 0, launches onto that Virtual Display via root `am start --display <id>`.
      * When freeformBounds is provided and rooted, launches in freeform window mode fitted to the grid tile.
      */
     fun launchClone(
         context: Context,
         account: CloneAccount,
         freeformBounds: Rect? = null,
-        useRootFreeform: Boolean = false
+        useRootFreeform: Boolean = false,
+        displayId: Int? = null
     ): Result<String> {
         return runCatching {
             val uri = buildLaunchUri(account)
+            fun shQuote(value: String): String = "'" + value.replace("'", "'\"'\"'") + "'"
+
+            // Launch onto a specific Virtual Display via root shell when displayId is provided
+            if (displayId != null && displayId >= 0) {
+                val targetUriStr = uri?.toString()
+                val launchComponent = context.packageManager
+                    .getLaunchIntentForPackage(account.packageName)
+                    ?.component
+                    ?.flattenToShortString()
+                val qPkg = shQuote(account.packageName)
+                val cmd = when {
+                    targetUriStr != null ->
+                        "am start --display $displayId -a android.intent.action.VIEW -d ${shQuote(targetUriStr)} -p $qPkg"
+                    launchComponent != null ->
+                        "am start --display $displayId -n ${shQuote(launchComponent)}"
+                    else ->
+                        "am start --display $displayId -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p $qPkg"
+                }
+                var res = RootHelper.runSuCommand(cmd, timeoutSec = 8L)
+                var outLower = res.output.lowercase()
+                val alreadyOnOtherDisplay = outLower.contains("warning: activity not started") ||
+                    outLower.contains("delivered to currently running")
+                if (alreadyOnOtherDisplay) {
+                    RootHelper.runSuCommand("am force-stop $qPkg", timeoutSec = 5L)
+                    Thread.sleep(350L)
+                    res = RootHelper.runSuCommand(cmd, timeoutSec = 8L)
+                    outLower = res.output.lowercase()
+                }
+                val launchOk = res.exitCode == 0 &&
+                    !outLower.contains("error:") &&
+                    !outLower.contains("unknown option") &&
+                    !outLower.contains("exception") &&
+                    !outLower.contains("not allowed") &&
+                    !outLower.contains("warning: activity not started")
+                if (launchOk) {
+                    return@runCatching if (uri != null) {
+                        "สั่งเปิดบน D$displayId (${account.packageName} -> Place ${extractPlaceId(account.placeId, account.vipLink)})"
+                    } else {
+                        "สั่งเปิดบน D$displayId (${account.packageName})"
+                    }
+                }
+                error("เปิดลงจอ D$displayId ไม่สำเร็จ: ${res.output.trim().take(140)}")
+            }
 
             // Prefer root freeform launch when tiling is enabled for reliable multi-window sizing
             if (useRootFreeform && freeformBounds != null) {
                 val targetUriStr = uri?.toString()
-                val cmd = if (targetUriStr != null) {
-                    "am start --windowingMode 5 -a android.intent.action.VIEW -d '$targetUriStr' -p '${account.packageName}'"
-                } else {
-                    "monkey -p '${account.packageName}' -c android.intent.category.LAUNCHER 1"
+                val launchComponent = context.packageManager
+                    .getLaunchIntentForPackage(account.packageName)
+                    ?.component
+                    ?.flattenToShortString()
+                val qPkg = shQuote(account.packageName)
+                val cmd = when {
+                    targetUriStr != null ->
+                        "am start --windowingMode 5 -a android.intent.action.VIEW -d ${shQuote(targetUriStr)} -p $qPkg"
+                    launchComponent != null ->
+                        "am start --windowingMode 5 -n ${shQuote(launchComponent)}"
+                    else ->
+                        "monkey -p $qPkg -c android.intent.category.LAUNCHER 1"
                 }
                 val res = RootHelper.runSuCommand(cmd, timeoutSec = 8L)
-                if (res.exitCode == 0) {
-                    RootHelper.resizePackageTaskBounds(account.packageName, freeformBounds)
+                val outLower = res.output.lowercase()
+                val launchOk = res.exitCode == 0 &&
+                    !outLower.contains("error:") &&
+                    !outLower.contains("unknown option") &&
+                    !outLower.contains("exception")
+                if (launchOk) {
                     return@runCatching if (uri != null) {
                         "สั่งเปิด (Freeform) ${account.packageName} -> Place ${extractPlaceId(account.placeId, account.vipLink)}"
                     } else {
@@ -194,7 +251,14 @@ object RobloxLauncher {
             }
 
             val optionsBundle = if (freeformBounds != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                ActivityOptions.makeBasic().setLaunchBounds(freeformBounds).toBundle()
+                val options = ActivityOptions.makeBasic().setLaunchBounds(freeformBounds)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    runCatching {
+                        val method = options.javaClass.getMethod("setLaunchWindowingMode", Int::class.javaPrimitiveType)
+                        method.invoke(options, 5) // WINDOWING_MODE_FREEFORM
+                    }
+                }
+                options.toBundle()
             } else null
 
             if (optionsBundle != null) {
