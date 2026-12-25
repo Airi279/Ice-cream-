@@ -103,21 +103,28 @@ object VirtualDisplayManager {
             } else {
                 "/system/bin/app_process"
             }
-            val startCmd = "ICE_VDISP_TOKEN=$qTok CLASSPATH=$qApk nohup $appProc /system/bin $daemonClass $PORT >/data/local/tmp/ice_vdisp.log 2>&1 &"
+            // Pass token both via env var and 2nd CLI arg (some su binaries strip env vars),
+            // and fall back cleanly if setsid/nohup are absent on stripped Android 10 shells.
+            val coreCmd = "ICE_VDISP_TOKEN=$qTok CLASSPATH=$qApk $appProc /system/bin $daemonClass $PORT $qTok"
+            val startCmd = "if command -v setsid >/dev/null 2>&1; then " +
+                "ICE_VDISP_TOKEN=$qTok CLASSPATH=$qApk setsid $appProc /system/bin $daemonClass $PORT $qTok </dev/null >/data/local/tmp/ice_vdisp.log 2>&1 & " +
+                "elif command -v nohup >/dev/null 2>&1; then " +
+                "ICE_VDISP_TOKEN=$qTok CLASSPATH=$qApk nohup $appProc /system/bin $daemonClass $PORT $qTok </dev/null >/data/local/tmp/ice_vdisp.log 2>&1 & " +
+                "else $coreCmd </dev/null >/data/local/tmp/ice_vdisp.log 2>&1 & fi"
             val res = RootHelper.runSuCommand(startCmd, timeoutSec = 5L)
             if (res.exitCode != 0) {
                 return@withContext Result.failure(
                     IllegalStateException("เริ่มตัวช่วย Virtual Display ไม่สำเร็จ (exit ${res.exitCode})")
                 )
             }
-            repeat(15) {
+            repeat(25) {
                 delay(200L)
                 if (isHealthyPong(sendRawLine(formatAuthCmd("PING")))) {
                     return@withContext Result.success(Unit)
                 }
             }
-            val logHint = RootHelper.runSuCommand("tail -n 3 /data/local/tmp/ice_vdisp.log 2>/dev/null", timeoutSec = 2L)
-                .output.trim().take(120)
+            val logHint = RootHelper.runSuCommand("tail -n 5 /data/local/tmp/ice_vdisp.log 2>/dev/null", timeoutSec = 2L)
+                .output.trim().replace('\n', ' ').take(180)
             Result.failure(
                 IllegalStateException(
                     "ตัวช่วย Virtual Display ไม่ตอบสนอง" + if (logHint.isNotBlank()) " ($logHint)" else ""

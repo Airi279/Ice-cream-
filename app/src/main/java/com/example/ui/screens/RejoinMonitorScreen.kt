@@ -115,6 +115,7 @@ fun RejoinMonitorScreen(
     screenThumbnails: Map<String, Bitmap>,
     thumbnailTimestamps: Map<String, Long>,
     virtualDisplayIds: Map<String, Int>,
+    virtualDisplayStatus: String = "",
     settings: WatchdogSettings,
     isWatchdogRunning: Boolean,
     isServerRunning: Boolean,
@@ -407,6 +408,67 @@ fun RejoinMonitorScreen(
                             borderColor = WaffleBorder.copy(alpha = 0.35f),
                             onClick = onCaptureThumbnails
                         )
+                    }
+                }
+            }
+
+            if (settings.useVirtualDisplays && virtualDisplayStatus.isNotBlank()) {
+                val isVdOk = virtualDisplayStatus.contains("พร้อมใช้งาน")
+                val accent = if (isVdOk) EmeraldPrimary else CrimsonError
+                val bg = if (isVdOk) EmeraldContainer else CrimsonContainer
+                item(key = "vd_status_banner") {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = bg,
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.48f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Monitor,
+                                contentDescription = null,
+                                tint = accent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = virtualDisplayStatus,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 11.sp
+                                ),
+                                color = if (isVdOk) accent else TextPrimary,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (!isVdOk) {
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = BgObsidian.copy(alpha = 0.65f),
+                                    border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clickable { onToggleVirtualDisplays(false) }
+                                        .testTag("switch_virtual_off_button")
+                                ) {
+                                    Text(
+                                        text = "ปิด Virtual",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = accent,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }

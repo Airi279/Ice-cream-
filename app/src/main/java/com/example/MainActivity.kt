@@ -170,6 +170,7 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
     val screenThumbnails by viewModel.screenThumbnails.collectAsStateWithLifecycle()
     val thumbnailTimestamps by viewModel.thumbnailTimestamps.collectAsStateWithLifecycle()
     val virtualDisplayIds by viewModel.virtualDisplayIds.collectAsStateWithLifecycle()
+    val virtualDisplayStatus by viewModel.virtualDisplayStatus.collectAsStateWithLifecycle()
     val nowMs by viewModel.nowMs.collectAsStateWithLifecycle()
     val autoexecFolders by viewModel.autoexecFolders.collectAsStateWithLifecycle()
     val hasAllFilesAccess by viewModel.hasAllFilesAccess.collectAsStateWithLifecycle()
@@ -412,6 +413,7 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
                             screenThumbnails = screenThumbnails,
                             thumbnailTimestamps = thumbnailTimestamps,
                             virtualDisplayIds = virtualDisplayIds,
+                            virtualDisplayStatus = virtualDisplayStatus,
                             settings = settings,
                             isWatchdogRunning = isWatchdogRunning,
                             isServerRunning = isServerRunning,

@@ -2011,7 +2011,7 @@ class WatchdogForegroundService : Service() {
                 }
 
                 val enabledPkgs = enabled.map { it.packageName }
-                if (rooted && settings.autoTileWindows) {
+                if (rooted && settings.autoTileWindows && !settings.useVirtualDisplays) {
                     RootHelper.disableFreeformWindowSupport()
                     RootHelper.clearStuckFreeformTasks(enabledPkgs, removeStacks = true)
                     if (RootHelper.lockLandscapeOnce()) {
@@ -2020,8 +2020,8 @@ class WatchdogForegroundService : Service() {
                     delay(700L)
                 }
 
-                // Compute FULL landscape grid up front (RoyXer XML method, no Freeform)
-                var gridBounds = if (settings.autoTileWindows) {
+                // Compute FULL landscape grid up front (RoyXer XML method, only when Virtual: OFF)
+                val gridBounds = if (settings.autoTileWindows && !settings.useVirtualDisplays) {
                     RootHelper.computeGridBounds(
                         applicationContext,
                         enabled.size,
@@ -2031,7 +2031,11 @@ class WatchdogForegroundService : Service() {
 
                 WatchdogRuntimeHub.addLog(
                     "START",
-                    "เริ่มเปิดที่เลือก ${enabled.size} จอ (จัดพิกัดหน้าต่าง • หน่วง ${settings.launchDelaySec} วิ)"
+                    if (settings.useVirtualDisplays) {
+                        "เริ่มเปิดที่เลือก ${enabled.size} จอ (โหมด Virtual Display • หน่วง ${settings.launchDelaySec} วิ)"
+                    } else {
+                        "เริ่มเปิดที่เลือก ${enabled.size} จอ (จัดพิกัดหน้าต่าง • หน่วง ${settings.launchDelaySec} วิ)"
+                    }
                 )
 
                 // Single clean launch pass per clone (avoids unnecessary second restart)
@@ -2127,20 +2131,31 @@ class WatchdogForegroundService : Service() {
         try {
             var targetVirtualDisplayId: Int? = null
             val previousVirtualDisplayId = WatchdogRuntimeHub.virtualDisplayIds.value[pkg]
-            if (rooted && settings.useVirtualDisplays) {
+            if (settings.useVirtualDisplays) {
+                if (!rooted) {
+                    val msg = "ต้องใช้สิทธิ์ Root สำหรับ Virtual Display (หรือปิด Virtual: OFF)"
+                    WatchdogRuntimeHub.removeVirtualDisplayId(pkg)
+                    WatchdogRuntimeHub.setVirtualDisplayStatus(msg)
+                    WatchdogRuntimeHub.addLog(pkg, msg, isError = true)
+                    return false
+                }
                 val vdResult = VirtualDisplayManager.createOrGetDisplay(applicationContext, pkg)
                 vdResult.onSuccess { dId ->
                     targetVirtualDisplayId = dId
                     WatchdogRuntimeHub.setVirtualDisplayId(pkg, dId)
                     WatchdogRuntimeHub.setVirtualDisplayStatus("Virtual Display พร้อมใช้งาน (D$dId)")
                 }.onFailure { err ->
+                    val reason = err.message ?: "สร้าง Virtual Display ไม่ผ่าน"
                     WatchdogRuntimeHub.removeVirtualDisplayId(pkg)
-                    WatchdogRuntimeHub.setVirtualDisplayStatus(err.message ?: "สร้าง Virtual Display ไม่ผ่าน")
+                    WatchdogRuntimeHub.setVirtualDisplayStatus(reason)
                     WatchdogRuntimeHub.addLog(
                         pkg,
-                        "Virtual Display ไม่พร้อม (${err.message}) -> สลับไปเปิดแบบหน้าต่างลอยสำรอง",
+                        "Virtual Display ไม่สำเร็จ: $reason (ไม่เปิดหน้าต่างลอยทับจอหลัก)",
                         isError = true
                     )
+                }
+                if (targetVirtualDisplayId == null) {
+                    return false
                 }
             }
 

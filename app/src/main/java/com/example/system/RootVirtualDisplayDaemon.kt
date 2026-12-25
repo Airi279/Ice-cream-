@@ -39,7 +39,7 @@ import java.util.concurrent.atomic.AtomicReference
 object RootVirtualDisplayDaemon {
 
     const val DEFAULT_PORT = 18082
-    const val PROTOCOL_VERSION = "v2"
+    const val PROTOCOL_VERSION = "v3"
     private const val VIRTUAL_DISPLAY_FLAG_PUBLIC = 1
     private const val VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY = 8
     private const val VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH = 64
@@ -180,12 +180,16 @@ object RootVirtualDisplayDaemon {
         if (Looper.getMainLooper() == null) {
             Looper.prepareMainLooper()
         }
+        // Must initialize ActivityThread system context on the main thread (with Looper prepared)
+        // to avoid RuntimeException: Can't create handler inside thread that has not called Looper.prepare().
+        initSystemContextOnCurrentThread()
         val port = args.firstOrNull()?.toIntOrNull()?.takeIf { it in 1024..65535 } ?: DEFAULT_PORT
-        authToken = System.getenv("ICE_VDISP_TOKEN")?.trim().orEmpty()
+        authToken = System.getenv("ICE_VDISP_TOKEN")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: args.getOrNull(1)?.trim().orEmpty()
         var server: ServerSocket? = null
         try {
             server = ServerSocket(port, 16, InetAddress.getLoopbackAddress())
-            println("READY $PROTOCOL_VERSION $port")
+            println("READY $PROTOCOL_VERSION $port sdk=${Build.VERSION.SDK_INT} ctx=${cachedSystemContext != null}")
             System.out.flush()
             while (running.get()) {
                 val client = try {
@@ -456,14 +460,31 @@ object RootVirtualDisplayDaemon {
                 lastErr = "dmg:${t.javaClass.simpleName}:${t.cause?.message ?: t.message}"
                 attempts.add(lastErr)
             }
+
+            // 4) Try direct IDisplayManager Binder call (works even if ActivityThread.systemMain() fails on custom ROMs)
+            try {
+                val direct = tryCreateViaIDisplayManagerBinder(key, name, width, height, dpi, reader, surface, flags)
+                if (direct != null && direct.displayId > 0) {
+                    sessions[key] = direct
+                    return "OK ${direct.displayId}"
+                }
+            } catch (t: Throwable) {
+                lastErr = "idm:${t.javaClass.simpleName}:${t.cause?.message ?: t.message}"
+                attempts.add(lastErr)
+            }
         }
 
         try {
             reader.close()
         } catch (_: Throwable) {
         }
-        val summary = attempts.distinct().takeLast(2).joinToString(" | ").ifBlank { lastErr }
-        return "ERR $summary"
+        val ctxHint = if (cachedSystemContext == null) {
+            "ctx=null(${systemContextError.ifBlank { "unknown" }})"
+        } else {
+            "ctx=ok"
+        }
+        val summary = attempts.distinct().takeLast(3).joinToString(" | ").ifBlank { lastErr }
+        return "ERR sdk=${Build.VERSION.SDK_INT} $ctxHint $summary"
     }
 
     private fun tryCreateViaDisplayManagerPublic(
@@ -492,19 +513,118 @@ object RootVirtualDisplayDaemon {
 
     @Volatile
     private var cachedSystemContext: Any? = null
+    @Volatile
+    private var systemContextError: String = ""
 
-    private fun getSystemContext(): Any? {
+    private fun initSystemContextOnCurrentThread(): Any? {
         cachedSystemContext?.let { return it }
         return try {
             val atCls = Class.forName("android.app.ActivityThread")
             val currentAt = runCatching { atCls.getMethod("currentActivityThread").invoke(null) }.getOrNull()
                 ?: atCls.getMethod("systemMain").invoke(null)
             val ctx = atCls.getMethod("getSystemContext").invoke(currentAt)
-            if (ctx != null) cachedSystemContext = ctx
+            if (ctx != null) {
+                cachedSystemContext = ctx
+                systemContextError = ""
+            } else {
+                systemContextError = "getSystemContext_null"
+            }
             ctx
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            systemContextError = "${t.javaClass.simpleName}:${t.cause?.message ?: t.message}".take(80)
             null
         }
+    }
+
+    private fun getSystemContext(): Any? {
+        cachedSystemContext?.let { return it }
+        // If called from a worker thread without Looper, prepare one safely before attempting fallback
+        if (Looper.myLooper() == null) {
+            runCatching { Looper.prepare() }
+        }
+        return initSystemContextOnCurrentThread()
+    }
+
+    /**
+     * Fallback calling IDisplayManager.createVirtualDisplay directly via ServiceManager("display")
+     * with a minimal IVirtualDisplayCallback Proxy (no Context required).
+     */
+    private fun tryCreateViaIDisplayManagerBinder(
+        key: String,
+        name: String,
+        width: Int,
+        height: Int,
+        dpi: Int,
+        reader: ImageReader,
+        surface: Surface,
+        flags: Int
+    ): DisplaySession? {
+        val smCls = Class.forName("android.os.ServiceManager")
+        val binder = smCls.getMethod("getService", String::class.java).invoke(null, "display") as? android.os.IBinder
+            ?: return null
+        val stubCls = Class.forName("android.hardware.display.IDisplayManager\$Stub")
+        val idm = stubCls.getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder) ?: return null
+        val cbStubCls = Class.forName("android.hardware.display.IVirtualDisplayCallback\$Stub")
+        val cbInterfaceCls = Class.forName("android.hardware.display.IVirtualDisplayCallback")
+        val callbackBinder = android.os.Binder()
+        val cbProxy = java.lang.reflect.Proxy.newProxyInstance(
+            cbStubCls.classLoader,
+            arrayOf(cbInterfaceCls)
+        ) { _, method, _ ->
+            when (method.name) {
+                "asBinder" -> callbackBinder
+                "toString" -> "IceCreamVDCallback($key)"
+                "hashCode" -> key.hashCode()
+                else -> null
+            }
+        }
+        // Prefer real DisplayManagerGlobal.VirtualDisplayCallback (extends IVirtualDisplayCallback.Stub) when available
+        val dmgCb = runCatching {
+            val cbCls = Class.forName("android.hardware.display.DisplayManagerGlobal\$VirtualDisplayCallback")
+            val ctor = cbCls.declaredConstructors.firstOrNull { it.parameterTypes.size == 2 }
+            ctor?.isAccessible = true
+            ctor?.newInstance(null, imageHandler)
+        }.getOrNull() ?: cbProxy
+
+        val methods = idm.javaClass.methods.filter { it.name == "createVirtualDisplay" }
+        var createdDisplayId = -1
+        for (m in methods) {
+            val pt = m.parameterTypes
+            val res = when {
+                // Android 9-10 (10 params): (IVirtualDisplayCallback, IMediaProjection, String pkg, String name, int w, int h, int dpi, Surface, int flags, String uniqueId)
+                pt.size == 10 && pt[2] == String::class.java && pt[3] == String::class.java ->
+                    m.invoke(idm, dmgCb, null, "android", name, width, height, dpi, surface, flags, "ice_$key")
+                // Android 8 (9 params): (IVirtualDisplayCallback, IMediaProjection, String pkg, String name, int w, int h, int dpi, Surface, int flags)
+                pt.size == 9 && pt[2] == String::class.java && pt[3] == String::class.java ->
+                    m.invoke(idm, dmgCb, null, "android", name, width, height, dpi, surface, flags)
+                else -> continue
+            }
+            if (res is Int && res > 0) {
+                createdDisplayId = res
+                break
+            }
+        }
+        if (createdDisplayId <= 0) return null
+
+        val releaseFn = {
+            runCatching {
+                val rel = idm.javaClass.methods.firstOrNull {
+                    it.name == "releaseVirtualDisplay" && it.parameterTypes.size == 1
+                }
+                rel?.invoke(idm, dmgCb)
+            }
+            Unit
+        }
+        return DisplaySession(
+            key = key,
+            displayId = createdDisplayId,
+            width = width,
+            height = height,
+            dpi = dpi,
+            imageReader = reader,
+            virtualDisplay = null,
+            releaseFn = releaseFn
+        )
     }
 
     private fun tryCreateViaVirtualDisplayConfig(
