@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
+import android.system.Os
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.Surface
@@ -39,7 +40,10 @@ import java.util.concurrent.atomic.AtomicReference
 object RootVirtualDisplayDaemon {
 
     const val DEFAULT_PORT = 18082
-    const val PROTOCOL_VERSION = "v4"
+    const val PROTOCOL_VERSION = "v5"
+    private const val SYSTEM_UID = 1000
+    private const val SHELL_UID = 2000
+    private val uidLock = Any()
     private const val VIRTUAL_DISPLAY_FLAG_PUBLIC = 1
     private const val VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY = 8
     private const val VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH = 64
@@ -443,53 +447,92 @@ object RootVirtualDisplayDaemon {
 
         var lastErr = "unsupported"
         val attempts = mutableListOf<String>()
+
+        fun fmtErr(tag: String, t: Throwable): String {
+            val root = if (t is java.lang.reflect.InvocationTargetException && t.targetException != null) {
+                t.targetException
+            } else {
+                t.cause ?: t
+            }
+            return "$tag:${root.javaClass.simpleName}:${root.message}"
+        }
+
+        // Android 10+ DisplayManagerService.validatePackageName requires the calling UID to own the packageName:
+        // - uid 1000 (system) owns "android" (used by ActivityThread.systemMain().getSystemContext())
+        // - uid 2000 (shell) owns "com.android.shell" (scrcpy path)
+        // Running as uid 0 (root) without matching euid always throws "packageName must match the calling uid".
         for (flags in flagCandidates) {
-            // 1) Try VirtualDisplayConfig + DisplayManager/DisplayManagerGlobal (Android 11-15+)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // Pass A: euid = 1000 (system) with packageName = "android"
+            val sysResult = withEffectiveUid(SYSTEM_UID) {
+                // 1) VirtualDisplayConfig (Android 11+)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    try {
+                        val vd = tryCreateViaVirtualDisplayConfig(name, width, height, dpi, surface, flags)
+                        if (vd != null && vd.display != null && vd.display.displayId > 0) {
+                            return@withEffectiveUid registerSession(vd)
+                        }
+                    } catch (t: Throwable) {
+                        lastErr = fmtErr("vdc@1000", t)
+                        attempts.add(lastErr)
+                    }
+                }
+
+                // 2) Public DisplayManager.createVirtualDisplay (Android 8-15)
                 try {
-                    val vd = tryCreateViaVirtualDisplayConfig(name, width, height, dpi, surface, flags)
+                    val vd = tryCreateViaDisplayManagerPublic(name, width, height, dpi, surface, flags)
                     if (vd != null && vd.display != null && vd.display.displayId > 0) {
-                        return registerSession(vd)
+                        return@withEffectiveUid registerSession(vd)
                     }
                 } catch (t: Throwable) {
-                    lastErr = "vdc:${t.javaClass.simpleName}:${t.cause?.message ?: t.message}"
+                    lastErr = fmtErr("dm@1000", t)
                     attempts.add(lastErr)
                 }
-            }
 
-            // 2) Try public DisplayManager.createVirtualDisplay (Android 8-15, best path on Android 10!)
-            try {
-                val vd = tryCreateViaDisplayManagerPublic(name, width, height, dpi, surface, flags)
-                if (vd != null && vd.display != null && vd.display.displayId > 0) {
-                    return registerSession(vd)
+                // 3) DisplayManagerGlobal legacy reflection (7/8/9/10/11-param signatures)
+                try {
+                    val vd = tryCreateViaDisplayManagerGlobalLegacy(name, width, height, dpi, surface, flags)
+                    if (vd != null && vd.display != null && vd.display.displayId > 0) {
+                        return@withEffectiveUid registerSession(vd)
+                    }
+                } catch (t: Throwable) {
+                    lastErr = fmtErr("dmg@1000", t)
+                    attempts.add(lastErr)
                 }
-            } catch (t: Throwable) {
-                lastErr = "dm:${t.javaClass.simpleName}:${t.cause?.message ?: t.message}"
-                attempts.add(lastErr)
-            }
 
-            // 3) Try DisplayManagerGlobal legacy reflection (handles 7/8/9/10/11-param Android 8-13 signatures)
-            try {
-                val vd = tryCreateViaDisplayManagerGlobalLegacy(name, width, height, dpi, surface, flags)
-                if (vd != null && vd.display != null && vd.display.displayId > 0) {
-                    return registerSession(vd)
+                // 4) Direct IDisplayManager Binder call as "android" (uid 1000)
+                try {
+                    val direct = tryCreateViaIDisplayManagerBinder(
+                        key, name, width, height, dpi, reader, surface, flags, callingPkg = "android"
+                    )
+                    if (direct != null && direct.displayId > 0) {
+                        sessions[key] = direct
+                        return@withEffectiveUid "OK ${direct.displayId}"
+                    }
+                } catch (t: Throwable) {
+                    lastErr = fmtErr("idm@1000", t)
+                    attempts.add(lastErr)
                 }
-            } catch (t: Throwable) {
-                lastErr = "dmg:${t.javaClass.simpleName}:${t.cause?.message ?: t.message}"
-                attempts.add(lastErr)
+                null
             }
+            if (sysResult != null) return sysResult
 
-            // 4) Try direct IDisplayManager Binder call (works even if ActivityThread.systemMain() fails on custom ROMs)
-            try {
-                val direct = tryCreateViaIDisplayManagerBinder(key, name, width, height, dpi, reader, surface, flags)
-                if (direct != null && direct.displayId > 0) {
-                    sessions[key] = direct
-                    return "OK ${direct.displayId}"
+            // Pass B: euid = 2000 (shell) with packageName = "com.android.shell" (scrcpy path)
+            val shellResult = withEffectiveUid(SHELL_UID) {
+                try {
+                    val direct = tryCreateViaIDisplayManagerBinder(
+                        key, name, width, height, dpi, reader, surface, flags, callingPkg = "com.android.shell"
+                    )
+                    if (direct != null && direct.displayId > 0) {
+                        sessions[key] = direct
+                        return@withEffectiveUid "OK ${direct.displayId}"
+                    }
+                } catch (t: Throwable) {
+                    lastErr = fmtErr("idm@2000", t)
+                    attempts.add(lastErr)
                 }
-            } catch (t: Throwable) {
-                lastErr = "idm:${t.javaClass.simpleName}:${t.cause?.message ?: t.message}"
-                attempts.add(lastErr)
+                null
             }
+            if (shellResult != null) return shellResult
         }
 
         try {
@@ -563,9 +606,36 @@ object RootVirtualDisplayDaemon {
         return initSystemContextOnCurrentThread()
     }
 
+    private fun <T> withEffectiveUid(targetUid: Int, block: () -> T): T = synchronized(uidLock) {
+        val canSwitch = runCatching { Os.geteuid() == 0 }.getOrDefault(false)
+        if (!canSwitch || targetUid == 0) {
+            return block()
+        }
+        var switchedGid = false
+        var switchedUid = false
+        try {
+            // Drop egid first, then euid (root saved-uid stays 0 so we can restore immediately)
+            runCatching {
+                Os.setegid(targetUid)
+                switchedGid = true
+            }
+            Os.seteuid(targetUid)
+            switchedUid = true
+            return block()
+        } finally {
+            // Restore euid first, then egid
+            if (switchedUid) {
+                runCatching { Os.seteuid(0) }
+            }
+            if (switchedGid) {
+                runCatching { Os.setegid(0) }
+            }
+        }
+    }
+
     /**
      * Fallback calling IDisplayManager.createVirtualDisplay directly via ServiceManager("display")
-     * with a minimal IVirtualDisplayCallback Proxy (no Context required).
+     * with a matching callingPkg ("android" for uid 1000, "com.android.shell" for uid 2000).
      */
     private fun tryCreateViaIDisplayManagerBinder(
         key: String,
@@ -575,7 +645,8 @@ object RootVirtualDisplayDaemon {
         dpi: Int,
         reader: ImageReader,
         surface: Surface,
-        flags: Int
+        flags: Int,
+        callingPkg: String = "android"
     ): DisplaySession? {
         val smCls = Class.forName("android.os.ServiceManager")
         val binder = smCls.getMethod("getService", String::class.java).invoke(null, "display") as? android.os.IBinder
@@ -611,10 +682,10 @@ object RootVirtualDisplayDaemon {
             val res = when {
                 // Android 9-10 (10 params): (IVirtualDisplayCallback, IMediaProjection, String pkg, String name, int w, int h, int dpi, Surface, int flags, String uniqueId)
                 pt.size == 10 && pt[2] == String::class.java && pt[3] == String::class.java ->
-                    m.invoke(idm, dmgCb, null, "android", name, width, height, dpi, surface, flags, "ice_$key")
+                    m.invoke(idm, dmgCb, null, callingPkg, name, width, height, dpi, surface, flags, "ice_$key")
                 // Android 8 (9 params): (IVirtualDisplayCallback, IMediaProjection, String pkg, String name, int w, int h, int dpi, Surface, int flags)
                 pt.size == 9 && pt[2] == String::class.java && pt[3] == String::class.java ->
-                    m.invoke(idm, dmgCb, null, "android", name, width, height, dpi, surface, flags)
+                    m.invoke(idm, dmgCb, null, callingPkg, name, width, height, dpi, surface, flags)
                 else -> continue
             }
             if (res is Int && res > 0) {
