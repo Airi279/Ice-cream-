@@ -183,13 +183,30 @@ object RootVirtualDisplayDaemon {
         // Must initialize ActivityThread system context on the main thread (with Looper prepared)
         // to avoid RuntimeException: Can't create handler inside thread that has not called Looper.prepare().
         initSystemContextOnCurrentThread()
-        val port = args.firstOrNull()?.toIntOrNull()?.takeIf { it in 1024..65535 } ?: DEFAULT_PORT
+        val preferredPort = args.firstOrNull()?.toIntOrNull()?.takeIf { it in 1024..65535 } ?: DEFAULT_PORT
         authToken = System.getenv("ICE_VDISP_TOKEN")?.trim()?.takeIf { it.isNotEmpty() }
             ?: args.getOrNull(1)?.trim().orEmpty()
         var server: ServerSocket? = null
+        var boundPort = -1
+        var lastBindErr: Throwable? = null
+        val candidatePorts = (listOf(preferredPort) + (DEFAULT_PORT..(DEFAULT_PORT + 17))).distinct()
         try {
-            server = ServerSocket(port, 16, InetAddress.getLoopbackAddress())
-            println("READY $PROTOCOL_VERSION $port sdk=${Build.VERSION.SDK_INT} ctx=${cachedSystemContext != null}")
+            for (candidate in candidatePorts) {
+                try {
+                    val s = ServerSocket()
+                    s.reuseAddress = true
+                    s.bind(java.net.InetSocketAddress(InetAddress.getLoopbackAddress(), candidate), 16)
+                    server = s
+                    boundPort = candidate
+                    break
+                } catch (be: java.net.BindException) {
+                    lastBindErr = be
+                }
+            }
+            if (server == null || boundPort <= 0) {
+                throw lastBindErr ?: IllegalStateException("No free loopback port in $DEFAULT_PORT..${DEFAULT_PORT + 17}")
+            }
+            println("READY $PROTOCOL_VERSION $boundPort sdk=${Build.VERSION.SDK_INT} ctx=${cachedSystemContext != null}")
             System.out.flush()
             while (running.get()) {
                 val client = try {

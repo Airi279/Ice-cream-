@@ -35,6 +35,9 @@ object VirtualDisplayManager {
     var activeViewerPackage: String? = null
 
     @Volatile
+    private var activePort: Int = PORT
+
+    @Volatile
     private var authToken: String = ""
 
     private fun getOrCreateToken(context: Context?): String {
@@ -87,12 +90,20 @@ object VirtualDisplayManager {
                 return@withContext Result.success(Unit)
             }
 
-            // If an outdated APK daemon or mismatched-token daemon is still alive, terminate it first
+            // If no healthy v3 daemon responds, force-clean any stale/zombie daemon before restarting
             if (pingReply != null && pingReply.startsWith("PONG")) {
                 sendRawLine(formatAuthCmd("SHUTDOWN"))
-                RootHelper.runSuCommand("pkill -f RootVirtualDisplayDaemon 2>/dev/null || true", timeoutSec = 3L)
-                delay(250L)
             }
+            val killCmd = "if [ -f /data/local/tmp/ice_vdisp.pid ]; then " +
+                "kill -9 \$(cat /data/local/tmp/ice_vdisp.pid) 2>/dev/null || true; " +
+                "rm -f /data/local/tmp/ice_vdisp.pid; fi; " +
+                "for p in /proc/[0-9]*; do " +
+                "case \"\$(tr '\\0' ' ' < \"\$p/cmdline\" 2>/dev/null)\" in " +
+                "*RootVirtualDisplayDaemon*) kill -9 \"\${p##*/}\" 2>/dev/null || true ;; " +
+                "esac; done; " +
+                "rm -f /data/local/tmp/ice_vdisp.log"
+            RootHelper.runSuCommand(killCmd, timeoutSec = 4L)
+            delay(350L)
 
             val apkPath = context.applicationInfo.sourceDir
             val qApk = "'" + apkPath.replace("'", "'\"'\"'") + "'"
@@ -103,22 +114,34 @@ object VirtualDisplayManager {
             } else {
                 "/system/bin/app_process"
             }
-            // Pass token both via env var and 2nd CLI arg (some su binaries strip env vars),
-            // and fall back cleanly if setsid/nohup are absent on stripped Android 10 shells.
+            // Start cleanly with setsid/nohup fallback, record PID, and allow daemon to auto-pick a free port if 18082 is held
             val coreCmd = "ICE_VDISP_TOKEN=$qTok CLASSPATH=$qApk $appProc /system/bin $daemonClass $PORT $qTok"
             val startCmd = "if command -v setsid >/dev/null 2>&1; then " +
                 "ICE_VDISP_TOKEN=$qTok CLASSPATH=$qApk setsid $appProc /system/bin $daemonClass $PORT $qTok </dev/null >/data/local/tmp/ice_vdisp.log 2>&1 & " +
                 "elif command -v nohup >/dev/null 2>&1; then " +
                 "ICE_VDISP_TOKEN=$qTok CLASSPATH=$qApk nohup $appProc /system/bin $daemonClass $PORT $qTok </dev/null >/data/local/tmp/ice_vdisp.log 2>&1 & " +
-                "else $coreCmd </dev/null >/data/local/tmp/ice_vdisp.log 2>&1 & fi"
+                "else $coreCmd </dev/null >/data/local/tmp/ice_vdisp.log 2>&1 & fi; " +
+                "echo \$! > /data/local/tmp/ice_vdisp.pid"
             val res = RootHelper.runSuCommand(startCmd, timeoutSec = 5L)
             if (res.exitCode != 0) {
                 return@withContext Result.failure(
                     IllegalStateException("เริ่มตัวช่วย Virtual Display ไม่สำเร็จ (exit ${res.exitCode})")
                 )
             }
-            repeat(25) {
+            activePort = PORT
+            repeat(25) { attempt ->
                 delay(200L)
+                // If daemon fell back to another port (e.g. 18083), read it from READY line in log
+                if (attempt >= 1) {
+                    val readyLine = RootHelper.runSuCommand(
+                        "grep -m1 '^READY ' /data/local/tmp/ice_vdisp.log 2>/dev/null || true",
+                        timeoutSec = 2L
+                    ).output.trim()
+                    val parsedPort = readyLine.split(' ').getOrNull(2)?.toIntOrNull()
+                    if (parsedPort != null && parsedPort in 1024..65535) {
+                        activePort = parsedPort
+                    }
+                }
                 if (isHealthyPong(sendRawLine(formatAuthCmd("PING")))) {
                     return@withContext Result.success(Unit)
                 }
@@ -170,7 +193,7 @@ object VirtualDisplayManager {
         val key = sanitizeKey(packageName)
         try {
             Socket().use { sock ->
-                sock.connect(InetSocketAddress("127.0.0.1", PORT), 1200)
+                sock.connect(InetSocketAddress("127.0.0.1", activePort), 1200)
                 sock.soTimeout = 2500
                 val out = DataOutputStream(BufferedOutputStream(sock.getOutputStream()))
                 val input = DataInputStream(BufferedInputStream(sock.getInputStream()))
@@ -254,7 +277,7 @@ object VirtualDisplayManager {
 
     private fun sendRawLine(cmd: String): String? = try {
         Socket().use { sock ->
-            sock.connect(InetSocketAddress("127.0.0.1", PORT), 1200)
+            sock.connect(InetSocketAddress("127.0.0.1", activePort), 1200)
             sock.soTimeout = 3500
             val out = DataOutputStream(BufferedOutputStream(sock.getOutputStream()))
             val input = DataInputStream(BufferedInputStream(sock.getInputStream()))
