@@ -113,6 +113,11 @@ object VirtualDisplayManager {
 
             val apkPath = context.applicationInfo.sourceDir
             val qApk = "'" + apkPath.replace("'", "'\"'\"'") + "'"
+            val dqApk = apkPath
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+                .replace("$", "\\$")
+                .replace("`", "\\`")
             val qTok = "'" + token.replace("'", "'\"'\"'") + "'"
             val daemonClass = RootVirtualDisplayDaemon::class.java.name
             val appProc = if (java.io.File("/system/bin/app_process64").exists()) {
@@ -120,14 +125,19 @@ object VirtualDisplayManager {
             } else {
                 "/system/bin/app_process"
             }
-            // Start cleanly with setsid/nohup fallback, record PID, and allow daemon to auto-pick a free port if 18082 is held
-            val coreCmd = "ICE_VDISP_TOKEN=$qTok CLASSPATH=$qApk $appProc /system/bin $daemonClass $PORT $qTok"
-            val startCmd = "if command -v setsid >/dev/null 2>&1; then " +
-                "ICE_VDISP_TOKEN=$qTok CLASSPATH=$qApk setsid $appProc /system/bin $daemonClass $PORT $qTok </dev/null >/data/local/tmp/ice_vdisp.log 2>&1 & " +
-                "elif command -v nohup >/dev/null 2>&1; then " +
-                "ICE_VDISP_TOKEN=$qTok CLASSPATH=$qApk nohup $appProc /system/bin $daemonClass $PORT $qTok </dev/null >/data/local/tmp/ice_vdisp.log 2>&1 & " +
-                "else $coreCmd </dev/null >/data/local/tmp/ice_vdisp.log 2>&1 & fi; " +
-                "echo \$! > /data/local/tmp/ice_vdisp.pid"
+            // Binder captures calling UID when /dev/binder is first opened.
+            // Launch directly as uid 1000 (system -> "android") or uid 2000 (shell -> "com.android.shell")
+            // while keeping the outer root shell responsible for opening the log file fd.
+            val subCmd = "ICE_VDISP_TOKEN=$token CLASSPATH=\\\"$dqApk\\\" $appProc /system/bin $daemonClass $PORT $token"
+            val prefix = if (java.io.File("/system/bin/setsid").exists() || java.io.File("/system/xbin/setsid").exists()) "setsid " else ""
+            val startCmd =
+                "if su 1000 -c id 2>/dev/null | grep -q 'uid=1000'; then " +
+                    "${prefix}su 1000 -c \"$subCmd\" </dev/null >/data/local/tmp/ice_vdisp.log 2>&1 & " +
+                "elif su 2000 -c id 2>/dev/null | grep -q 'uid=2000'; then " +
+                    "${prefix}su 2000 -c \"$subCmd\" </dev/null >/data/local/tmp/ice_vdisp.log 2>&1 & " +
+                "else " +
+                    "ICE_VDISP_TOKEN=$qTok CLASSPATH=$qApk ${prefix}$appProc /system/bin $daemonClass $PORT $qTok </dev/null >/data/local/tmp/ice_vdisp.log 2>&1 & " +
+                "fi; echo \$! > /data/local/tmp/ice_vdisp.pid"
             val res = RootHelper.runSuCommand(startCmd, timeoutSec = 5L)
             if (res.exitCode != 0) {
                 return@withContext Result.failure(

@@ -40,7 +40,7 @@ import java.util.concurrent.atomic.AtomicReference
 object RootVirtualDisplayDaemon {
 
     const val DEFAULT_PORT = 18082
-    const val PROTOCOL_VERSION = "v5"
+    const val PROTOCOL_VERSION = "v6"
     private const val SYSTEM_UID = 1000
     private const val SHELL_UID = 2000
     private val uidLock = Any()
@@ -211,7 +211,7 @@ object RootVirtualDisplayDaemon {
             if (server == null || boundPort <= 0) {
                 throw lastBindErr ?: IllegalStateException("No free loopback port in $DEFAULT_PORT..${DEFAULT_PORT + 17}")
             }
-            println("READY $PROTOCOL_VERSION $boundPort host=${loopbackIpv4.hostAddress} sdk=${Build.VERSION.SDK_INT} ctx=${cachedSystemContext != null}")
+            println("READY $PROTOCOL_VERSION $boundPort host=${loopbackIpv4.hostAddress} uid=${Os.getuid()} euid=${Os.geteuid()} sdk=${Build.VERSION.SDK_INT} ctx=${cachedSystemContext != null}")
             System.out.flush()
             while (running.get()) {
                 val client = try {
@@ -425,7 +425,8 @@ object RootVirtualDisplayDaemon {
             intArrayOf(
                 VIRTUAL_DISPLAY_FLAG_PUBLIC or VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
                     VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH,
-                VIRTUAL_DISPLAY_FLAG_PUBLIC or VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+                VIRTUAL_DISPLAY_FLAG_PUBLIC or VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY,
+                VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH
             )
         }
 
@@ -447,6 +448,7 @@ object RootVirtualDisplayDaemon {
 
         var lastErr = "unsupported"
         val attempts = mutableListOf<String>()
+        val realUid = runCatching { Os.getuid() }.getOrDefault(-1)
 
         fun fmtErr(tag: String, t: Throwable): String {
             val root = if (t is java.lang.reflect.InvocationTargetException && t.targetException != null) {
@@ -457,82 +459,78 @@ object RootVirtualDisplayDaemon {
             return "$tag:${root.javaClass.simpleName}:${root.message}"
         }
 
-        // Android 10+ DisplayManagerService.validatePackageName requires the calling UID to own the packageName:
-        // - uid 1000 (system) owns "android" (used by ActivityThread.systemMain().getSystemContext())
-        // - uid 2000 (shell) owns "com.android.shell" (scrcpy path)
-        // Running as uid 0 (root) without matching euid always throws "packageName must match the calling uid".
+        // Binder captures calling UID when /dev/binder is first opened, so launching the daemon as
+        // uid 1000 (system -> "android") or uid 2000 (shell -> "com.android.shell") is required on Android 10.
         for (flags in flagCandidates) {
-            // Pass A: euid = 1000 (system) with packageName = "android"
-            val sysResult = withEffectiveUid(SYSTEM_UID) {
-                // 1) VirtualDisplayConfig (Android 11+)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (realUid == SYSTEM_UID || realUid == 0) {
+                val sysResult = withEffectiveUid(SYSTEM_UID) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        try {
+                            val vd = tryCreateViaVirtualDisplayConfig(name, width, height, dpi, surface, flags)
+                            if (vd != null && vd.display != null && vd.display.displayId > 0) {
+                                return@withEffectiveUid registerSession(vd)
+                            }
+                        } catch (t: Throwable) {
+                            lastErr = fmtErr("vdc@1000", t)
+                            attempts.add(lastErr)
+                        }
+                    }
+
                     try {
-                        val vd = tryCreateViaVirtualDisplayConfig(name, width, height, dpi, surface, flags)
+                        val vd = tryCreateViaDisplayManagerPublic(name, width, height, dpi, surface, flags)
                         if (vd != null && vd.display != null && vd.display.displayId > 0) {
                             return@withEffectiveUid registerSession(vd)
                         }
                     } catch (t: Throwable) {
-                        lastErr = fmtErr("vdc@1000", t)
+                        lastErr = fmtErr("dm@1000", t)
                         attempts.add(lastErr)
                     }
-                }
 
-                // 2) Public DisplayManager.createVirtualDisplay (Android 8-15)
-                try {
-                    val vd = tryCreateViaDisplayManagerPublic(name, width, height, dpi, surface, flags)
-                    if (vd != null && vd.display != null && vd.display.displayId > 0) {
-                        return@withEffectiveUid registerSession(vd)
+                    try {
+                        val vd = tryCreateViaDisplayManagerGlobalLegacy(name, width, height, dpi, surface, flags)
+                        if (vd != null && vd.display != null && vd.display.displayId > 0) {
+                            return@withEffectiveUid registerSession(vd)
+                        }
+                    } catch (t: Throwable) {
+                        lastErr = fmtErr("dmg@1000", t)
+                        attempts.add(lastErr)
                     }
-                } catch (t: Throwable) {
-                    lastErr = fmtErr("dm@1000", t)
-                    attempts.add(lastErr)
-                }
 
-                // 3) DisplayManagerGlobal legacy reflection (7/8/9/10/11-param signatures)
-                try {
-                    val vd = tryCreateViaDisplayManagerGlobalLegacy(name, width, height, dpi, surface, flags)
-                    if (vd != null && vd.display != null && vd.display.displayId > 0) {
-                        return@withEffectiveUid registerSession(vd)
+                    try {
+                        val direct = tryCreateViaIDisplayManagerBinder(
+                            key, name, width, height, dpi, reader, surface, flags, callingPkg = "android"
+                        )
+                        if (direct != null && direct.displayId > 0) {
+                            sessions[key] = direct
+                            return@withEffectiveUid "OK ${direct.displayId}"
+                        }
+                    } catch (t: Throwable) {
+                        lastErr = fmtErr("idm@1000", t)
+                        attempts.add(lastErr)
                     }
-                } catch (t: Throwable) {
-                    lastErr = fmtErr("dmg@1000", t)
-                    attempts.add(lastErr)
+                    null
                 }
-
-                // 4) Direct IDisplayManager Binder call as "android" (uid 1000)
-                try {
-                    val direct = tryCreateViaIDisplayManagerBinder(
-                        key, name, width, height, dpi, reader, surface, flags, callingPkg = "android"
-                    )
-                    if (direct != null && direct.displayId > 0) {
-                        sessions[key] = direct
-                        return@withEffectiveUid "OK ${direct.displayId}"
-                    }
-                } catch (t: Throwable) {
-                    lastErr = fmtErr("idm@1000", t)
-                    attempts.add(lastErr)
-                }
-                null
+                if (sysResult != null) return sysResult
             }
-            if (sysResult != null) return sysResult
 
-            // Pass B: euid = 2000 (shell) with packageName = "com.android.shell" (scrcpy path)
-            val shellResult = withEffectiveUid(SHELL_UID) {
-                try {
-                    val direct = tryCreateViaIDisplayManagerBinder(
-                        key, name, width, height, dpi, reader, surface, flags, callingPkg = "com.android.shell"
-                    )
-                    if (direct != null && direct.displayId > 0) {
-                        sessions[key] = direct
-                        return@withEffectiveUid "OK ${direct.displayId}"
+            if (realUid == SHELL_UID || realUid == 0) {
+                val shellResult = withEffectiveUid(SHELL_UID) {
+                    try {
+                        val direct = tryCreateViaIDisplayManagerBinder(
+                            key, name, width, height, dpi, reader, surface, flags, callingPkg = "com.android.shell"
+                        )
+                        if (direct != null && direct.displayId > 0) {
+                            sessions[key] = direct
+                            return@withEffectiveUid "OK ${direct.displayId}"
+                        }
+                    } catch (t: Throwable) {
+                        lastErr = fmtErr("idm@2000", t)
+                        attempts.add(lastErr)
                     }
-                } catch (t: Throwable) {
-                    lastErr = fmtErr("idm@2000", t)
-                    attempts.add(lastErr)
+                    null
                 }
-                null
+                if (shellResult != null) return shellResult
             }
-            if (shellResult != null) return shellResult
         }
 
         try {
@@ -545,7 +543,7 @@ object RootVirtualDisplayDaemon {
             "ctx=ok"
         }
         val summary = attempts.distinct().takeLast(3).joinToString(" | ").ifBlank { lastErr }
-        return "ERR sdk=${Build.VERSION.SDK_INT} $ctxHint $summary"
+        return "ERR sdk=${Build.VERSION.SDK_INT} uid=$realUid $ctxHint $summary"
     }
 
     private fun tryCreateViaDisplayManagerPublic(
