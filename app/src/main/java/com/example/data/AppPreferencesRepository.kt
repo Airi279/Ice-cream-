@@ -43,6 +43,7 @@ class AppPreferencesRepository(private val context: Context) {
         val AUTO_MUTE_AUDIO = booleanPreferencesKey("auto_mute_audio")
         val ULTRA_LOW_MODE = booleanPreferencesKey("ultra_low_mode")
         val OPT_DISABLE_3D_RENDER = booleanPreferencesKey("opt_disable_3d_render")
+        val VIRTUAL_DISPLAY_RESOLUTION = stringPreferencesKey("virtual_display_resolution")
         val OPT_FPS_CAP_ENABLED = booleanPreferencesKey("opt_fps_cap_enabled")
         val OPT_FPS_CAP_VALUE = intPreferencesKey("opt_fps_cap_value")
         val OPT_POTATO_MODE = booleanPreferencesKey("opt_potato_mode")
@@ -160,6 +161,7 @@ class AppPreferencesRepository(private val context: Context) {
             prefs[Keys.ENABLE_OVERLAY] = updated.enableOverlay
             prefs[Keys.AUTO_TILE_WINDOWS] = updated.autoTileWindows
             prefs[Keys.USE_VIRTUAL_DISPLAYS] = updated.useVirtualDisplays
+            prefs[Keys.VIRTUAL_DISPLAY_RESOLUTION] = updated.virtualDisplayResolution.key
             prefs[Keys.AUTO_LOW_GRAPHICS] = updated.autoLowGraphics
             prefs[Keys.AUTO_MUTE_AUDIO] = updated.autoMuteAudio
             prefs[Keys.ULTRA_LOW_MODE] = updated.ultraLowMode
@@ -308,6 +310,7 @@ class AppPreferencesRepository(private val context: Context) {
             enableOverlay = prefs[Keys.ENABLE_OVERLAY] ?: false,
             autoTileWindows = prefs[Keys.AUTO_TILE_WINDOWS] ?: true,
             useVirtualDisplays = prefs[Keys.USE_VIRTUAL_DISPLAYS] ?: true,
+            virtualDisplayResolution = VirtualDisplayResolution.fromKey(prefs[Keys.VIRTUAL_DISPLAY_RESOLUTION]),
             autoLowGraphics = prefs[Keys.AUTO_LOW_GRAPHICS] ?: true,
             autoMuteAudio = prefs[Keys.AUTO_MUTE_AUDIO] ?: true,
             ultraLowMode = prefs[Keys.ULTRA_LOW_MODE] ?: false,

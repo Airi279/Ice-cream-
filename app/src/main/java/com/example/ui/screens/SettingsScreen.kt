@@ -83,6 +83,7 @@ import com.example.data.CheckMethod
 import kotlin.math.abs
 import com.example.data.CloneAccount
 import com.example.data.DeviceMode
+import com.example.data.VirtualDisplayResolution
 import com.example.data.WatchdogSettings
 import com.example.system.AutoexecInstaller
 import com.example.ui.components.CaramelPillButton
@@ -126,6 +127,7 @@ fun SettingsScreen(
     onDisplayDpiChange: (Int) -> Unit = {},
     onResetDisplaySize: () -> Unit = {},
     onAutoTileWindowsChange: (Boolean) -> Unit,
+    onVirtualDisplayResolutionChange: (VirtualDisplayResolution) -> Unit = {},
     onAutoLowGraphicsChange: (Boolean) -> Unit,
     onAutoMuteAudioChange: (Boolean) -> Unit,
     onCustomScriptChange: (String) -> Unit,
@@ -644,6 +646,65 @@ fun SettingsScreen(
                                 onCheckedChange = onAutoTileWindowsChange,
                                 testTag = "toggle_auto_tile_switch"
                             )
+                            HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "ความละเอียดจอเสมือน (Virtual Display)",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = TextPrimary
+                                )
+                                Text(
+                                    text = "ลดขนาดเพื่อประหยัด GPU และ RAM (กด Start หรือ Rejoin เพื่อเริ่มใช้ขนาดใหม่)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    VirtualDisplayResolution.entries.forEach { preset ->
+                                        val selected = settings.virtualDisplayResolution == preset
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = if (selected) EmeraldContainer else SurfaceSlateHigh,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (selected) EmeraldPrimary.copy(alpha = 0.7f) else WaffleBorder.copy(alpha = 0.4f)
+                                            ),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(48.dp)
+                                                .clickable { onVirtualDisplayResolutionChange(preset) }
+                                                .testTag("vd_res_${preset.key}")
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.fillMaxSize(),
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.Center
+                                            ) {
+                                                Text(
+                                                    text = preset.label,
+                                                    style = MaterialTheme.typography.labelMedium.copy(
+                                                        fontFamily = MonoFontFamily,
+                                                        fontWeight = FontWeight.Bold
+                                                    ),
+                                                    color = if (selected) EmeraldPrimary else TextPrimary,
+                                                    maxLines = 1
+                                                )
+                                                Text(
+                                                    text = preset.hint,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (selected) EmeraldPrimary.copy(alpha = 0.9f) else TextMuted,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
                             ToggleOptionRow(
                                 title = "กราฟิกต่ำสุดอัตโนมัติ (Quality Level 1)",

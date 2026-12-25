@@ -40,6 +40,24 @@ enum class CloneStatus {
     DISCONNECTED
 }
 
+enum class VirtualDisplayResolution(
+    val key: String,
+    val width: Int,
+    val height: Int,
+    val dpi: Int,
+    val label: String,
+    val hint: String
+) {
+    HD_640("640x360", 640, 360, 160, "640×360", "มาตรฐาน"),
+    MD_480("480x270", 480, 270, 120, "480×270", "ประหยัด"),
+    LD_320("320x180", 320, 180, 100, "320×180", "ต่ำสุด");
+
+    companion object {
+        fun fromKey(key: String?): VirtualDisplayResolution =
+            entries.firstOrNull { it.key == key } ?: HD_640
+    }
+}
+
 enum class CookieCopyFormat(val storageKey: String) {
     COOKIE_ONLY("cookie"),
     USER_AND_COOKIE("user_cookie");
@@ -204,6 +222,7 @@ data class WatchdogSettings(
     val enableOverlay: Boolean = false,
     val autoTileWindows: Boolean = true,
     val useVirtualDisplays: Boolean = true,
+    val virtualDisplayResolution: VirtualDisplayResolution = VirtualDisplayResolution.HD_640,
     val autoLowGraphics: Boolean = true,
     val autoMuteAudio: Boolean = true,
     val ultraLowMode: Boolean = false,

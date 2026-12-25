@@ -2139,11 +2139,18 @@ class WatchdogForegroundService : Service() {
                     WatchdogRuntimeHub.addLog(pkg, msg, isError = true)
                     return false
                 }
-                val vdResult = VirtualDisplayManager.createOrGetDisplay(applicationContext, pkg)
+                val vdRes = settings.virtualDisplayResolution
+                val vdResult = VirtualDisplayManager.createOrGetDisplay(
+                    context = applicationContext,
+                    packageName = pkg,
+                    width = vdRes.width,
+                    height = vdRes.height,
+                    dpi = vdRes.dpi
+                )
                 vdResult.onSuccess { dId ->
                     targetVirtualDisplayId = dId
                     WatchdogRuntimeHub.setVirtualDisplayId(pkg, dId)
-                    WatchdogRuntimeHub.setVirtualDisplayStatus("Virtual Display พร้อมใช้งาน (D$dId)")
+                    WatchdogRuntimeHub.setVirtualDisplayStatus("Virtual Display พร้อมใช้งาน (D$dId • ${vdRes.label})")
                 }.onFailure { err ->
                     val reason = err.message ?: "สร้าง Virtual Display ไม่ผ่าน"
                     WatchdogRuntimeHub.removeVirtualDisplayId(pkg)
@@ -2160,10 +2167,23 @@ class WatchdogForegroundService : Service() {
             }
 
             if (targetVirtualDisplayId != null) {
+                val vdRes = settings.virtualDisplayResolution
                 val needsMoveFromMain = previousVirtualDisplayId != targetVirtualDisplayId
                 if (isAutoRejoin || forceStopBeforeLaunch || needsMoveFromMain) {
                     RootHelper.forceStopPackage(pkg)
                     delay(350L)
+                }
+                // Expand any leftover App Cloner floating-window XML bounds to fill the selected Virtual Display size
+                RootHelper.applyAppClonerFloatingBounds(
+                    context = applicationContext,
+                    packageName = pkg,
+                    bounds = Rect(0, 0, vdRes.width, vdRes.height),
+                    stopFirst = true
+                ).onSuccess { xmlPath ->
+                    WatchdogRuntimeHub.addLog(
+                        pkg,
+                        "ขยายเต็มจอ D$targetVirtualDisplayId [0,0,${vdRes.width},${vdRes.height}] -> ${xmlPath.substringAfterLast('/')}"
+                    )
                 }
                 if (settings.autoLowGraphics || settings.autoMuteAudio) {
                     RootHelper.applyRobloxLowGraphicsAndMute(

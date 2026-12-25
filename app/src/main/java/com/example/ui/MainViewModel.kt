@@ -29,6 +29,7 @@ import com.example.data.RemoteCommand
 import com.example.data.SystemStatsSnapshot
 import com.example.data.VaultAccountEntry
 import com.example.data.VaultCategory
+import com.example.data.VirtualDisplayResolution
 import com.example.data.WatchdogSettings
 import com.example.data.WorkerSlotState
 import com.example.data.WorkerStatusSnapshot
@@ -394,9 +395,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateVirtualDisplayResolution(resolution: VirtualDisplayResolution) {
+        viewModelScope.launch {
+            val prev = settings.value.virtualDisplayResolution
+            if (prev == resolution) return@launch
+            repository.updateSettings { it.copy(virtualDisplayResolution = resolution) }
+            emitMessage("ตั้งความละเอียดจอเสมือนเป็น ${resolution.label} แล้ว (กด Start / Rejoin เพื่อใช้ขนาดใหม่)")
+        }
+    }
+
     fun sendVirtualTap(packageName: String, normX: Float, normY: Float) {
+        val res = settings.value.virtualDisplayResolution
         viewModelScope.launch(Dispatchers.IO) {
-            VirtualDisplayManager.sendTap(packageName, normX, normY)
+            VirtualDisplayManager.sendTap(packageName, normX, normY, res.width, res.height)
         }
     }
 
@@ -408,8 +419,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         normY2: Float,
         durationMs: Int = 220
     ) {
+        val res = settings.value.virtualDisplayResolution
         viewModelScope.launch(Dispatchers.IO) {
-            VirtualDisplayManager.sendSwipe(packageName, normX1, normY1, normX2, normY2, durationMs)
+            VirtualDisplayManager.sendSwipe(packageName, normX1, normY1, normX2, normY2, durationMs, res.width, res.height)
         }
     }
 

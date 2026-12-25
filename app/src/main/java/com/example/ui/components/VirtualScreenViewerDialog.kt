@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -58,6 +60,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -176,11 +179,18 @@ fun VirtualScreenViewerDialog(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            dismissOnBackPress = true,
+            dismissOnClickOutside = true,
+            decorFitsSystemWindows = true
+        )
     ) {
+        BackHandler(enabled = true, onBack = onDismiss)
         Surface(
             modifier = Modifier
                 .fillMaxSize()
+                .safeDrawingPadding()
                 .padding(10.dp),
             shape = RoundedCornerShape(22.dp),
             color = BgObsidian,
@@ -198,6 +208,21 @@ fun VirtualScreenViewerDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(SurfaceSlateHigh)
+                            .testTag("viewer_back_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "ย้อนกลับ",
+                            tint = TextPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                     Column(modifier = Modifier.weight(1f)) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -247,6 +272,7 @@ fun VirtualScreenViewerDialog(
                             .size(48.dp)
                             .clip(CircleShape)
                             .background(SurfaceSlateHigh)
+                            .testTag("viewer_close_button")
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
@@ -451,12 +477,14 @@ fun VirtualScreenViewerDialog(
                 ) {
                     if (isVirtualActive) {
                         ViewerActionPill(
-                            label = "Back",
+                            label = "Back จอ",
                             icon = Icons.AutoMirrored.Rounded.ArrowBack,
                             bg = SurfaceSlateHigh,
                             fg = TextPrimary,
                             onClick = { onSendKey(KeyEvent.KEYCODE_BACK) },
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1.05f)
+                                .testTag("viewer_display_back_key")
                         )
                         ViewerActionPill(
                             label = "พิมพ์",

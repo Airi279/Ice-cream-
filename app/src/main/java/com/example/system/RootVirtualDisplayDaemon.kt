@@ -12,6 +12,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.system.Os
 import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import java.io.BufferedInputStream
@@ -40,7 +41,7 @@ import java.util.concurrent.atomic.AtomicReference
 object RootVirtualDisplayDaemon {
 
     const val DEFAULT_PORT = 18082
-    const val PROTOCOL_VERSION = "v8"
+    const val PROTOCOL_VERSION = "v10"
     private const val SYSTEM_UID = 1000
     private const val SHELL_UID = 2000
     private val uidLock = Any()
@@ -286,11 +287,11 @@ object RootVirtualDisplayDaemon {
                     }
                     val existing = sessions[key]
                     if (existing != null && existing.displayId > 0) {
-                        if (existing.isAlive()) {
+                        if (existing.isAlive() && existing.width == w && existing.height == h && existing.dpi == dpi) {
                             writeLine(output, "OK ${existing.displayId}")
                             return
                         }
-                        // Clean up invalidated display before recreating
+                        // Clean up invalidated or resized display before recreating
                         sessions.remove(key)?.close()
                     }
                     val res = createSession(key, w, h, dpi)
@@ -370,14 +371,19 @@ object RootVirtualDisplayDaemon {
 
                 "KEY" -> {
                     val key = parts.getOrNull(1).orEmpty()
-                    val keyCode = parts.getOrNull(2)?.toIntOrNull() ?: 4
+                    val keyCode = parts.getOrNull(2)?.toIntOrNull() ?: KeyEvent.KEYCODE_BACK
                     val session = sessions[key]
                     if (session == null) {
                         writeLine(output, "ERR no_session")
                         return
                     }
-                    execInput("-d", session.displayId.toString(), "keyevent", keyCode.toString())
-                    writeLine(output, "OK")
+                    val ok = injectKeyEvent(session.displayId, keyCode)
+                    if (ok) {
+                        writeLine(output, "OK")
+                    } else {
+                        val fbOk = execInput("-d", session.displayId.toString(), "keyevent", keyCode.toString())
+                        writeLine(output, if (fbOk) "FALLBACK" else "ERR key_failed")
+                    }
                 }
 
                 "TEXT" -> {
@@ -817,6 +823,74 @@ object RootVirtualDisplayDaemon {
     private var cachedInputManager: Any? = null
     @Volatile
     private var cachedSetDisplayIdMethod: Method? = null
+    @Volatile
+    private var cachedKeySetDisplayIdMethod: Method? = null
+
+    private fun resolveInputManagerAndInject(): Pair<Any, Method>? {
+        val im = cachedInputManager ?: run {
+            val candidates = listOf(
+                "android.hardware.input.InputManager",
+                "android.hardware.input.InputManagerGlobal"
+            )
+            var resolved: Any? = null
+            for (clsName in candidates) {
+                try {
+                    val cls = Class.forName(clsName)
+                    val inst = cls.getMethod("getInstance").invoke(null)
+                    if (inst != null) {
+                        resolved = inst
+                        break
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+            resolved?.also { cachedInputManager = it }
+        } ?: return null
+        val inject = cachedInjectMethod ?: im.javaClass
+            .getMethod("injectInputEvent", android.view.InputEvent::class.java, Int::class.javaPrimitiveType)
+            .also { cachedInjectMethod = it }
+        return im to inject
+    }
+
+    private fun injectKeyEvent(displayId: Int, keyCode: Int): Boolean = try {
+        val (im, inject) = resolveInputManagerAndInject() ?: return false
+        val setDisp = cachedKeySetDisplayIdMethod ?: KeyEvent::class.java
+            .getMethod("setDisplayId", Int::class.javaPrimitiveType)
+            .also { cachedKeySetDisplayIdMethod = it }
+        val now = SystemClock.uptimeMillis()
+        val down = KeyEvent(
+            now,
+            now,
+            KeyEvent.ACTION_DOWN,
+            keyCode,
+            0,
+            0,
+            android.view.KeyCharacterMap.VIRTUAL_KEYBOARD,
+            0,
+            0,
+            InputDevice.SOURCE_KEYBOARD
+        )
+        setDisp.invoke(down, displayId)
+        val okDown = inject.invoke(im, down, INJECT_INPUT_EVENT_MODE_ASYNC) == true
+        SystemClock.sleep(16L)
+        val up = KeyEvent(
+            now,
+            SystemClock.uptimeMillis(),
+            KeyEvent.ACTION_UP,
+            keyCode,
+            0,
+            0,
+            android.view.KeyCharacterMap.VIRTUAL_KEYBOARD,
+            0,
+            0,
+            InputDevice.SOURCE_KEYBOARD
+        )
+        setDisp.invoke(up, displayId)
+        val okUp = inject.invoke(im, up, INJECT_INPUT_EVENT_MODE_ASYNC) == true
+        okDown && okUp
+    } catch (_: Throwable) {
+        false
+    }
 
     private fun injectMotionEvent(
         displayId: Int,
@@ -834,28 +908,7 @@ object RootVirtualDisplayDaemon {
                 .also { cachedSetDisplayIdMethod = it }
             setDisp.invoke(ev, displayId)
 
-            val im = cachedInputManager ?: run {
-                val candidates = listOf(
-                    "android.hardware.input.InputManager",
-                    "android.hardware.input.InputManagerGlobal"
-                )
-                var resolved: Any? = null
-                for (clsName in candidates) {
-                    try {
-                        val cls = Class.forName(clsName)
-                        val inst = cls.getMethod("getInstance").invoke(null)
-                        if (inst != null) {
-                            resolved = inst
-                            break
-                        }
-                    } catch (_: Throwable) {
-                    }
-                }
-                resolved?.also { cachedInputManager = it }
-            } ?: return false
-            val inject = cachedInjectMethod ?: im.javaClass
-                .getMethod("injectInputEvent", android.view.InputEvent::class.java, Int::class.javaPrimitiveType)
-                .also { cachedInjectMethod = it }
+            val (im, inject) = resolveInputManagerAndInject() ?: return false
             val res = inject.invoke(im, ev, INJECT_INPUT_EVENT_MODE_ASYNC)
             res == true
         } finally {
@@ -865,12 +918,14 @@ object RootVirtualDisplayDaemon {
         false
     }
 
-    private fun execInput(vararg args: String) {
-        try {
-            val cmd = arrayOf("input") + args
+    private fun execInput(vararg args: String): Boolean {
+        val bin = if (java.io.File("/system/bin/input").exists()) "/system/bin/input" else "input"
+        return try {
+            val cmd = arrayOf(bin) + args
             val proc = Runtime.getRuntime().exec(cmd)
-            proc.waitFor()
+            proc.waitFor() == 0
         } catch (_: Throwable) {
+            false
         }
     }
 

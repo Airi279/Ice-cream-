@@ -32,7 +32,6 @@ import androidx.compose.material.icons.outlined.ManageAccounts
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -399,16 +398,6 @@ fun RejoinMonitorScreen(
                         onClick = onAutoScanAddClones,
                         modifier = Modifier.testTag("go_to_accounts_button")
                     )
-                    if (enabledAccounts.isNotEmpty() && isRooted == true && isWatchdogRunning) {
-                        ToolbarPillButton(
-                            text = "จับภาพจอ",
-                            icon = Icons.Rounded.CameraAlt,
-                            containerColor = SurfaceSlateHigh,
-                            contentColor = TextPrimary,
-                            borderColor = WaffleBorder.copy(alpha = 0.35f),
-                            onClick = onCaptureThumbnails
-                        )
-                    }
                 }
             }
 

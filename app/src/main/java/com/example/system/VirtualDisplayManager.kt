@@ -304,7 +304,8 @@ object VirtualDisplayManager {
 
     suspend fun sendKey(packageName: String, keyCode: Int): Boolean = withContext(Dispatchers.IO) {
         val key = sanitizeKey(packageName)
-        sendLine("KEY $key $keyCode")?.startsWith("OK") == true
+        val reply = sendLine("KEY $key $keyCode")
+        reply == "OK" || reply == "FALLBACK"
     }
 
     suspend fun sendText(packageName: String, text: String): Boolean = withContext(Dispatchers.IO) {

@@ -466,6 +466,7 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
                             onDisplayDpiChange = viewModel::updateDisplayDpi,
                             onResetDisplaySize = viewModel::resetDisplaySizeNow,
                             onAutoTileWindowsChange = viewModel::updateAutoTileWindows,
+                            onVirtualDisplayResolutionChange = viewModel::updateVirtualDisplayResolution,
                             onAutoLowGraphicsChange = viewModel::updateAutoLowGraphics,
                             onAutoMuteAudioChange = viewModel::updateAutoMuteAudio,
                             onCustomScriptChange = viewModel::updateCustomUserScript,

@@ -173,7 +173,7 @@ object RobloxLauncher {
                     ?.component
                     ?.flattenToShortString()
                 val qPkg = shQuote(account.packageName)
-                val cmd = when {
+                val baseCmd = when {
                     targetUriStr != null ->
                         "am start --display $displayId -a android.intent.action.VIEW -d ${shQuote(targetUriStr)} -p $qPkg"
                     launchComponent != null ->
@@ -181,14 +181,23 @@ object RobloxLauncher {
                     else ->
                         "am start --display $displayId -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p $qPkg"
                 }
-                var res = RootHelper.runSuCommand(cmd, timeoutSec = 8L)
+                var activeCmd = baseCmd.replaceFirst(
+                    "--display $displayId ",
+                    "--display $displayId --windowingMode 1 "
+                )
+                var res = RootHelper.runSuCommand(activeCmd, timeoutSec = 8L)
                 var outLower = res.output.lowercase()
+                if (outLower.contains("unknown option") || outLower.contains("windowingmode")) {
+                    activeCmd = baseCmd
+                    res = RootHelper.runSuCommand(activeCmd, timeoutSec = 8L)
+                    outLower = res.output.lowercase()
+                }
                 val alreadyOnOtherDisplay = outLower.contains("warning: activity not started") ||
                     outLower.contains("delivered to currently running")
                 if (alreadyOnOtherDisplay) {
                     RootHelper.runSuCommand("am force-stop $qPkg", timeoutSec = 5L)
                     Thread.sleep(350L)
-                    res = RootHelper.runSuCommand(cmd, timeoutSec = 8L)
+                    res = RootHelper.runSuCommand(activeCmd, timeoutSec = 8L)
                     outLower = res.output.lowercase()
                 }
                 val launchOk = res.exitCode == 0 &&
