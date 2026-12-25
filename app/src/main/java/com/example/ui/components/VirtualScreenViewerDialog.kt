@@ -317,13 +317,17 @@ fun VirtualScreenViewerDialog(
                                         lastMoveMs = downTime
                                         lastCoords = coords
                                         lastTapOffset = start
+                                        val tw = liveBitmap?.width?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_WIDTH
+                                        val th = liveBitmap?.height?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_HEIGHT
                                         touchScope.launch {
                                             VirtualDisplayManager.sendTouch(
                                                 account.packageName,
                                                 MotionEvent.ACTION_DOWN,
                                                 coords.first,
                                                 coords.second,
-                                                downTime
+                                                downTime,
+                                                tw,
+                                                th
                                             )
                                         }
                                     },
@@ -334,36 +338,48 @@ fun VirtualScreenViewerDialog(
                                         val now = SystemClock.uptimeMillis()
                                         if (now - lastMoveMs >= 40L) {
                                             lastMoveMs = now
+                                            val tw = liveBitmap?.width?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_WIDTH
+                                            val th = liveBitmap?.height?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_HEIGHT
                                             touchScope.launch {
                                                 VirtualDisplayManager.sendTouch(
                                                     account.packageName,
                                                     MotionEvent.ACTION_MOVE,
                                                     coords.first,
                                                     coords.second,
-                                                    downTime
+                                                    downTime,
+                                                    tw,
+                                                    th
                                                 )
                                             }
                                         }
                                     },
                                     onDragEnd = {
+                                        val tw = liveBitmap?.width?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_WIDTH
+                                        val th = liveBitmap?.height?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_HEIGHT
                                         touchScope.launch {
                                             VirtualDisplayManager.sendTouch(
                                                 account.packageName,
                                                 MotionEvent.ACTION_UP,
                                                 lastCoords.first,
                                                 lastCoords.second,
-                                                downTime
+                                                downTime,
+                                                tw,
+                                                th
                                             )
                                         }
                                     },
                                     onDragCancel = {
+                                        val tw = liveBitmap?.width?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_WIDTH
+                                        val th = liveBitmap?.height?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_HEIGHT
                                         touchScope.launch {
                                             VirtualDisplayManager.sendTouch(
                                                 account.packageName,
                                                 MotionEvent.ACTION_CANCEL,
                                                 lastCoords.first,
                                                 lastCoords.second,
-                                                downTime
+                                                downTime,
+                                                tw,
+                                                th
                                             )
                                         }
                                     }
