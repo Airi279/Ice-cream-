@@ -40,7 +40,7 @@ import java.util.concurrent.atomic.AtomicReference
 object RootVirtualDisplayDaemon {
 
     const val DEFAULT_PORT = 18082
-    const val PROTOCOL_VERSION = "v6"
+    const val PROTOCOL_VERSION = "v8"
     private const val SYSTEM_UID = 1000
     private const val SHELL_UID = 2000
     private val uidLock = Any()

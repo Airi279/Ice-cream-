@@ -113,11 +113,6 @@ object VirtualDisplayManager {
 
             val apkPath = context.applicationInfo.sourceDir
             val qApk = "'" + apkPath.replace("'", "'\"'\"'") + "'"
-            val dqApk = apkPath
-                .replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("$", "\\$")
-                .replace("`", "\\`")
             val qTok = "'" + token.replace("'", "'\"'\"'") + "'"
             val daemonClass = RootVirtualDisplayDaemon::class.java.name
             val appProc = if (java.io.File("/system/bin/app_process64").exists()) {
@@ -125,19 +120,36 @@ object VirtualDisplayManager {
             } else {
                 "/system/bin/app_process"
             }
+            val setsidPrefix = if (java.io.File("/system/bin/setsid").exists() || java.io.File("/system/xbin/setsid").exists()) "setsid " else ""
+            val runScript = "/data/local/tmp/ice_vdisp_run.sh"
+            val redir = "</dev/null >/data/local/tmp/ice_vdisp.log 2>&1 &"
+
             // Binder captures calling UID when /dev/binder is first opened.
-            // Launch directly as uid 1000 (system -> "android") or uid 2000 (shell -> "com.android.shell")
-            // while keeping the outer root shell responsible for opening the log file fd.
-            val subCmd = "ICE_VDISP_TOKEN=$token CLASSPATH=\\\"$dqApk\\\" $appProc /system/bin $daemonClass $PORT $token"
-            val prefix = if (java.io.File("/system/bin/setsid").exists() || java.io.File("/system/xbin/setsid").exists()) "setsid " else ""
+            // Using a standalone launcher script avoids all nested-quoting and `mcid su -c` quirks:
+            // verified on Redfinger Android 10 (KVIP-8): `su 1000 /system/bin/id` -> uid=1000(system).
+            val writeScriptCmd =
+                "cat > $runScript <<'ICE_EOF'\n" +
+                    "#!/system/bin/sh\n" +
+                    "export ICE_VDISP_TOKEN=$qTok\n" +
+                    "export CLASSPATH=$qApk\n" +
+                    "exec $appProc /system/bin $daemonClass $PORT $qTok\n" +
+                    "ICE_EOF\n" +
+                    "chmod 755 $runScript"
             val startCmd =
-                "if su 1000 -c id 2>/dev/null | grep -q 'uid=1000'; then " +
-                    "${prefix}su 1000 -c \"$subCmd\" </dev/null >/data/local/tmp/ice_vdisp.log 2>&1 & " +
-                "elif su 2000 -c id 2>/dev/null | grep -q 'uid=2000'; then " +
-                    "${prefix}su 2000 -c \"$subCmd\" </dev/null >/data/local/tmp/ice_vdisp.log 2>&1 & " +
-                "else " +
-                    "ICE_VDISP_TOKEN=$qTok CLASSPATH=$qApk ${prefix}$appProc /system/bin $daemonClass $PORT $qTok </dev/null >/data/local/tmp/ice_vdisp.log 2>&1 & " +
-                "fi; echo \$! > /data/local/tmp/ice_vdisp.pid"
+                "$writeScriptCmd\n" +
+                    "if su 1000 /system/bin/id 2>/dev/null | grep -q 'uid=1000'; then " +
+                        "${setsidPrefix}su 1000 /system/bin/sh $runScript $redir " +
+                    "elif su 2000 /system/bin/id 2>/dev/null | grep -q 'uid=2000'; then " +
+                        "${setsidPrefix}su 2000 /system/bin/sh $runScript $redir " +
+                    "elif su shell /system/bin/id 2>/dev/null | grep -q 'uid=2000'; then " +
+                        "${setsidPrefix}su shell /system/bin/sh $runScript $redir " +
+                    "elif su 1000 -c id 2>/dev/null | grep -q 'uid=1000'; then " +
+                        "${setsidPrefix}su 1000 -c $runScript $redir " +
+                    "elif su 2000 -c id 2>/dev/null | grep -q 'uid=2000'; then " +
+                        "${setsidPrefix}su 2000 -c $runScript $redir " +
+                    "else " +
+                        "${setsidPrefix}/system/bin/sh $runScript $redir " +
+                    "fi; echo \$! > /data/local/tmp/ice_vdisp.pid"
             val res = RootHelper.runSuCommand(startCmd, timeoutSec = 5L)
             if (res.exitCode != 0) {
                 return@withContext Result.failure(
