@@ -39,7 +39,7 @@ import java.util.concurrent.atomic.AtomicReference
 object RootVirtualDisplayDaemon {
 
     const val DEFAULT_PORT = 18082
-    const val PROTOCOL_VERSION = "v3"
+    const val PROTOCOL_VERSION = "v4"
     private const val VIRTUAL_DISPLAY_FLAG_PUBLIC = 1
     private const val VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY = 8
     private const val VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH = 64
@@ -189,13 +189,14 @@ object RootVirtualDisplayDaemon {
         var server: ServerSocket? = null
         var boundPort = -1
         var lastBindErr: Throwable? = null
+        val loopbackIpv4 = InetAddress.getByAddress("127.0.0.1", byteArrayOf(127, 0, 0, 1))
         val candidatePorts = (listOf(preferredPort) + (DEFAULT_PORT..(DEFAULT_PORT + 17))).distinct()
         try {
             for (candidate in candidatePorts) {
                 try {
                     val s = ServerSocket()
                     s.reuseAddress = true
-                    s.bind(java.net.InetSocketAddress(InetAddress.getLoopbackAddress(), candidate), 16)
+                    s.bind(java.net.InetSocketAddress(loopbackIpv4, candidate), 16)
                     server = s
                     boundPort = candidate
                     break
@@ -206,7 +207,7 @@ object RootVirtualDisplayDaemon {
             if (server == null || boundPort <= 0) {
                 throw lastBindErr ?: IllegalStateException("No free loopback port in $DEFAULT_PORT..${DEFAULT_PORT + 17}")
             }
-            println("READY $PROTOCOL_VERSION $boundPort sdk=${Build.VERSION.SDK_INT} ctx=${cachedSystemContext != null}")
+            println("READY $PROTOCOL_VERSION $boundPort host=${loopbackIpv4.hostAddress} sdk=${Build.VERSION.SDK_INT} ctx=${cachedSystemContext != null}")
             System.out.flush()
             while (running.get()) {
                 val client = try {

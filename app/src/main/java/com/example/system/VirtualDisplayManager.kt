@@ -40,6 +40,12 @@ object VirtualDisplayManager {
     @Volatile
     private var authToken: String = ""
 
+    @Volatile
+    private var lastSocketError: String = ""
+
+    @Volatile
+    private var lastPingReply: String = ""
+
     private fun getOrCreateToken(context: Context?): String {
         authToken.takeIf { it.isNotEmpty() }?.let { return it }
         if (context != null) {
@@ -129,6 +135,8 @@ object VirtualDisplayManager {
                 )
             }
             activePort = PORT
+            lastPingReply = ""
+            lastSocketError = ""
             repeat(25) { attempt ->
                 delay(200L)
                 // If daemon fell back to another port (e.g. 18083), read it from READY line in log
@@ -142,16 +150,27 @@ object VirtualDisplayManager {
                         activePort = parsedPort
                     }
                 }
-                if (isHealthyPong(sendRawLine(formatAuthCmd("PING")))) {
+                val reply = sendRawLine(formatAuthCmd("PING"))
+                lastPingReply = reply.orEmpty()
+                if (isHealthyPong(reply)) {
                     return@withContext Result.success(Unit)
                 }
             }
-            val logHint = RootHelper.runSuCommand("tail -n 5 /data/local/tmp/ice_vdisp.log 2>/dev/null", timeoutSec = 2L)
-                .output.trim().replace('\n', ' ').take(180)
+            val aliveCheck = RootHelper.runSuCommand(
+                "pid=\$(cat /data/local/tmp/ice_vdisp.pid 2>/dev/null); " +
+                    "if [ -n \"\$pid\" ] && kill -0 \"\$pid\" 2>/dev/null; then echo YES; else echo NO; fi",
+                timeoutSec = 2L
+            ).output.trim()
+            val logHint = RootHelper.runSuCommand("tail -n 3 /data/local/tmp/ice_vdisp.log 2>/dev/null", timeoutSec = 2L)
+                .output.trim().replace('\n', ' ').take(120)
+            val diag = buildString {
+                append("p=$activePort alive=$aliveCheck")
+                if (lastPingReply.isNotBlank()) append(" pong='$lastPingReply'")
+                if (lastSocketError.isNotBlank()) append(" err='$lastSocketError'")
+                if (logHint.isNotBlank()) append(" log='$logHint'")
+            }
             Result.failure(
-                IllegalStateException(
-                    "ตัวช่วย Virtual Display ไม่ตอบสนอง" + if (logHint.isNotBlank()) " ($logHint)" else ""
-                )
+                IllegalStateException("ตัวช่วย Virtual Display ไม่ตอบสนอง ($diag)")
             )
         }
     }
@@ -283,9 +302,11 @@ object VirtualDisplayManager {
             val input = DataInputStream(BufferedInputStream(sock.getInputStream()))
             out.write((cmd + "\n").toByteArray(StandardCharsets.UTF_8))
             out.flush()
+            lastSocketError = ""
             readLineAscii(input)
         }
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+        lastSocketError = "${t.javaClass.simpleName}:${t.message}".take(80)
         null
     }
 
