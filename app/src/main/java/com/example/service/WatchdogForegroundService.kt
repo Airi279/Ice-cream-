@@ -179,13 +179,20 @@ class WatchdogForegroundService : Service() {
     private val lastInvalidTargetCategory = java.util.concurrent.ConcurrentHashMap<String, VaultCategory>()
     private val processFirstSeenMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val cookieCheckThrottleMs = 60_000L
+    private val sysStatsMutex = Mutex()
+    @Volatile
     private var lastSysStatsSampleMs = 0L
     private var lastCpuTotal = 0L
     private var lastCpuIdle = 0L
+    @Volatile
     private var cachedCpuPercent: Int? = null
+    @Volatile
     private var cachedRamPercent: Int? = null
+    @Volatile
     private var cachedRamFreeMb: Long? = null
+    @Volatile
     private var cachedRamTotalMb: Long? = null
+    @Volatile
     private var cachedTempCelsius: Float? = null
     private var lastThumbnailCaptureMs = 0L
     private var lastVirtualThumbPollMs = 0L
@@ -199,6 +206,7 @@ class WatchdogForegroundService : Service() {
     private var landscapeLockedByWatchdog = false
     private var appliedDisplayDpi = 400
     private var cacheClearedForOpt = false
+    @Volatile
     private var activeLaunchPackages: Set<String>? = null
     private val forcedDisconnectPackages: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private val activeRejoinPackages: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
@@ -232,6 +240,11 @@ class WatchdogForegroundService : Service() {
             port = LocalHeartbeatServer.DEFAULT_PORT,
             onHeartbeat = { payload ->
                 serviceScope.launch {
+                    var postSettings: com.example.data.WatchdogSettings? = null
+                    var shouldPushWorker = false
+                    var vaultEntryIdToSync: String? = null
+                    var syncTargetPkg: String? = null
+                    var syncPlaceId: String = ""
                     runtimeEventMutex.withLock {
                         val accounts = repository.accountsFlow.first()
                         val enabled = accounts.filter { it.enabled }
@@ -263,19 +276,32 @@ class WatchdogForegroundService : Service() {
                             repository.updateKnownUsername(targetPkg, payload.username, payload.userId)
                         }
                         val settings = repository.settingsFlow.first()
+                        postSettings = settings
                         if (prevStatus != CloneStatus.IN_GAME) {
-                            pushWorkerSnapshotIfNeeded(settings)
+                            shouldPushWorker = true
                         }
                         if (acc != null && acc.activeVaultEntryId.isNotBlank()) {
-                            syncVaultEntryCategory(
-                                entryId = acc.activeVaultEntryId,
-                                newCategory = VaultCategory.FARMING,
-                                settings = settings,
-                                assignedPackage = targetPkg,
-                                placeId = payload.placeId.ifBlank { acc.placeId }
-                            )
+                            vaultEntryIdToSync = acc.activeVaultEntryId
+                            syncTargetPkg = targetPkg
+                            syncPlaceId = payload.placeId.ifBlank { acc.placeId }
                         }
                         pushOverlayRowsSnapshot()
+                    }
+                    // Run Firebase network I/O outside runtimeEventMutex so heartbeats aren't stalled.
+                    val settings = postSettings ?: return@launch
+                    if (shouldPushWorker) {
+                        pushWorkerSnapshotIfNeeded(settings)
+                    }
+                    val entryId = vaultEntryIdToSync
+                    val pkg = syncTargetPkg
+                    if (entryId != null && pkg != null) {
+                        syncVaultEntryCategory(
+                            entryId = entryId,
+                            newCategory = VaultCategory.FARMING,
+                            settings = settings,
+                            assignedPackage = pkg,
+                            placeId = syncPlaceId
+                        )
                     }
                 }
             },
@@ -582,10 +608,13 @@ class WatchdogForegroundService : Service() {
 
         val settings = repository.settingsFlow.first()
         val sysStatsIntervalMs = if (settings.optSlowOverlayStats) 10_000L else 3_000L
-        if ((now - lastSysStatsSampleMs) >= sysStatsIntervalMs) {
-            lastSysStatsSampleMs = now
-            val rooted = WatchdogRuntimeHub.isRooted.value == true
-            sampleSystemStats(rooted)
+        sysStatsMutex.withLock {
+            val checkNow = System.currentTimeMillis()
+            if ((checkNow - lastSysStatsSampleMs) >= sysStatsIntervalMs) {
+                lastSysStatsSampleMs = checkNow
+                val rooted = WatchdogRuntimeHub.isRooted.value == true
+                sampleSystemStats(rooted)
+            }
         }
         overlayWindow.setDisablePulse(settings.optDisableOverlayPulse)
         overlayWindow.updateSystemStats(cachedCpuPercent, cachedRamPercent)
@@ -1141,14 +1170,14 @@ class WatchdogForegroundService : Service() {
         val hbFresh = lastHeartbeat > 0L && (now - lastHeartbeat) <= timeoutMs
         val recentlyLaunched = lastLaunch > 0L && (now - lastLaunch) <= timeoutMs
 
+        val actualProcRunning = if (rooted) {
+            runningPackages?.contains(account.packageName) ?: RootHelper.isProcessRunning(account.packageName)
+        } else hbFresh
+
         val procRunning = when (settings.checkMethod) {
             CheckMethod.HEARTBEAT -> hbFresh
-            CheckMethod.PROCESS -> if (rooted) {
-                runningPackages?.contains(account.packageName) ?: RootHelper.isProcessRunning(account.packageName)
-            } else false
-            CheckMethod.HYBRID -> if (rooted) {
-                runningPackages?.contains(account.packageName) ?: RootHelper.isProcessRunning(account.packageName)
-            } else hbFresh
+            CheckMethod.PROCESS -> if (rooted) actualProcRunning else false
+            CheckMethod.HYBRID -> actualProcRunning
         }
 
         val launchedPastTimeout = lastLaunch > 0L && (now - lastLaunch) > timeoutMs
@@ -1158,9 +1187,11 @@ class WatchdogForegroundService : Service() {
             processFirstSeenMs.getOrPut(pkg) { now }
         } else {
             processFirstSeenMs.remove(pkg)
-            lastCookieCheckMs.remove(pkg)
-            lastCookieCheckResult.remove(pkg)
-            lastInvalidTargetCategory.remove(pkg)
+            if (!actualProcRunning) {
+                lastCookieCheckMs.remove(pkg)
+                lastCookieCheckResult.remove(pkg)
+                lastInvalidTargetCategory.remove(pkg)
+            }
         }
         if (hbFresh) {
             lastCookieCheckMs.remove(pkg)
@@ -2521,7 +2552,7 @@ class WatchdogForegroundService : Service() {
                     isError = true
                 )
             }
-            return true
+            return result.isSuccess
         } finally {
             activeRejoinPackages.remove(pkg)
         }

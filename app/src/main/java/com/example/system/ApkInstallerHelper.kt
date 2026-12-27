@@ -214,7 +214,12 @@ object ApkInstallerHelper {
                     requestMethod = "GET"
                     setRequestProperty("User-Agent", "Mozilla/5.0 (Android)")
                 }
-                val code = c.responseCode
+                val code = try {
+                    c.responseCode
+                } catch (e: Exception) {
+                    c.disconnect()
+                    throw e
+                }
                 if (code in listOf(301, 302, 303, 307, 308)) {
                     val loc = c.getHeaderField("Location").orEmpty().trim()
                     c.disconnect()

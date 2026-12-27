@@ -378,14 +378,16 @@ fun VirtualScreenViewerDialog(
                 autoCropLocked = false
                 autoCropAttempts = 0
                 lastCropScanMs[0] = 0L
-                Thread {
-                    runCatching {
-                        kotlinx.coroutines.runBlocking {
-                            VirtualDisplayManager.detachDirectSurface(pkgToDetach)
+                if (surfToRelease != null) {
+                    Thread {
+                        runCatching {
+                            kotlinx.coroutines.runBlocking {
+                                VirtualDisplayManager.detachDirectSurface(pkgToDetach)
+                            }
                         }
-                    }
-                    runCatching { surfToRelease?.release() }
-                }.start()
+                        runCatching { surfToRelease.release() }
+                    }.start()
+                }
             }
         }
     }
@@ -839,7 +841,7 @@ fun VirtualScreenViewerDialog(
                             .clip(RoundedCornerShape(12.dp))
                             .background(Color(0xFF070403))
                             .onSizeChanged { viewSize = it }
-                            .pointerInput(isVirtualActive, directSurfaceActive, directSurfaceSize, effectiveCropKey, viewSize, liveBitmap?.width, liveBitmap?.height) {
+                            .pointerInput(isVirtualActive, directSurfaceActive, directSurfaceSize, effectiveCropKey, viewSize, liveBitmap?.width, liveBitmap?.height, activeSyncTargets, syncAllEnabled) {
                                 if (!isVirtualActive) return@pointerInput
                                 detectTapGestures { offset ->
                                     val coords = mapToNormalized(offset) ?: return@detectTapGestures
@@ -892,7 +894,7 @@ fun VirtualScreenViewerDialog(
                                     }
                                 }
                             }
-                            .pointerInput(isVirtualActive, directSurfaceActive, directSurfaceSize, effectiveCropKey, viewSize, liveBitmap?.width, liveBitmap?.height) {
+                            .pointerInput(isVirtualActive, directSurfaceActive, directSurfaceSize, effectiveCropKey, viewSize, liveBitmap?.width, liveBitmap?.height, activeSyncTargets, syncAllEnabled) {
                                 if (!isVirtualActive) return@pointerInput
                                 var downTime = 0L
                                 var lastMoveMs = 0L
@@ -1128,14 +1130,16 @@ fun VirtualScreenViewerDialog(
                                                 autoCropLocked = false
                                                 autoCropAttempts = 0
                                                 lastCropScanMs[0] = 0L
-                                                Thread {
-                                                    runCatching {
-                                                        kotlinx.coroutines.runBlocking {
-                                                            VirtualDisplayManager.detachDirectSurface(pkgToDetach)
+                                                if (surfToRelease != null) {
+                                                    Thread {
+                                                        runCatching {
+                                                            kotlinx.coroutines.runBlocking {
+                                                                VirtualDisplayManager.detachDirectSurface(pkgToDetach)
+                                                            }
                                                         }
-                                                    }
-                                                    runCatching { surfToRelease?.release() }
-                                                }.start()
+                                                        runCatching { surfToRelease.release() }
+                                                    }.start()
+                                                }
                                                 return true
                                             }
 

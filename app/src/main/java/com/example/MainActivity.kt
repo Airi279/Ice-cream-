@@ -204,7 +204,7 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
     }
 
     var showStartPickerDialog by remember { mutableStateOf(false) }
-    var pendingStartPackages by remember { mutableStateOf<List<String>?>(null) }
+    var pendingStartPackages by rememberSaveable { mutableStateOf<List<String>?>(null) }
 
     val runStartAndMinimize: (List<String>?) -> Unit = { selected ->
         val started = viewModel.startAndLaunchAll(selected)
@@ -644,8 +644,9 @@ private fun StartClonePickerDialog(
     onDismiss: () -> Unit,
     onConfirm: (List<String>) -> Unit
 ) {
-    var selectedSet by remember(enabledAccounts) {
-        mutableStateOf(enabledAccounts.map { it.packageName }.toSet())
+    val packageKey = remember(enabledAccounts) { enabledAccounts.map { it.packageName } }
+    var selectedSet by remember(packageKey) {
+        mutableStateOf(packageKey.toSet())
     }
     AlertDialog(
         onDismissRequest = onDismiss,

@@ -395,9 +395,9 @@ object FirebaseVaultClient {
             val body = request("GET", url, null)
             if (body.isBlank() || body == "null") return@runCatching null
             val obj = JSONObject(body)
-            val legacyUltra = obj.optBoolean("ultraLowMode", true)
+            val legacyUltra = obj.optBoolean("ultraLowMode", false)
             val hasExplicitUltra = obj.has("ultraLowMode")
-            val optDefault = if (hasExplicitUltra) legacyUltra else true
+            val optDefault = if (hasExplicitUltra) legacyUltra else false
             RemoteCloudConfig(
                 checkIntervalSec = obj.optInt("checkIntervalSec", 10).coerceIn(3, 120),
                 disconnectTimeoutSec = obj.optInt("disconnectTimeoutSec", 90).coerceIn(10, 300),
@@ -539,8 +539,9 @@ object FirebaseVaultClient {
                             val entryKey = entryKeys.next()
                             val ts = entryMap.optJSONObject(entryKey)?.optLong("updatedAtMs", 0L) ?: 0L
                             if (ts in 1 until cutoff) {
-                                deleteDelivery(baseUrl, passcode, dev, entryKey)
-                                deleted++
+                                if (deleteDelivery(baseUrl, passcode, dev, entryKey).isSuccess) {
+                                    deleted++
+                                }
                             }
                         }
                     }
@@ -587,7 +588,20 @@ object FirebaseVaultClient {
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val body = stream?.let {
-                BufferedReader(InputStreamReader(it, StandardCharsets.UTF_8)).use { r -> r.readText() }
+                BufferedReader(InputStreamReader(it, StandardCharsets.UTF_8)).use { r ->
+                    val sb = StringBuilder()
+                    val buf = CharArray(8192)
+                    val maxChars = 4 * 1024 * 1024
+                    while (true) {
+                        val n = r.read(buf)
+                        if (n <= 0) break
+                        if (sb.length + n > maxChars) {
+                            error("Firebase response exceeded ${maxChars / (1024 * 1024)} MB limit")
+                        }
+                        sb.append(buf, 0, n)
+                    }
+                    sb.toString()
+                }
             }.orEmpty()
             if (code !in 200..299) {
                 error("HTTP $code จาก Firebase Realtime DB")

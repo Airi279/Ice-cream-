@@ -661,7 +661,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         next.optPeriodicGc &&
                         next.optStripTexturesAndClothing &&
                         next.optStripWorldLighting &&
-                        next.optClearCache &&
                         next.optDisableAnimations &&
                         next.optScaleDisplay &&
                         next.optDisableOverlayPulse &&
@@ -923,7 +922,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     potatoMode = s.optPotatoMode,
                     periodicGc = s.optPeriodicGc,
                     stripTexturesAndClothing = s.optStripTexturesAndClothing,
-                    stripWorldLighting = s.optStripWorldLighting
+                    stripWorldLighting = s.optStripWorldLighting,
+                    slowHeartbeat = s.optSlowHeartbeat,
+                    hideCoreGuiAndReassert3d = s.optHideCoreGuiAndReassert3d
                 )
                 _autoexecFolders.value = res.updatedFolders
                 if (res.successCount > 0) {
@@ -986,7 +987,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     potatoMode = s.optPotatoMode,
                     periodicGc = s.optPeriodicGc,
                     stripTexturesAndClothing = s.optStripTexturesAndClothing,
-                    stripWorldLighting = s.optStripWorldLighting
+                    stripWorldLighting = s.optStripWorldLighting,
+                    slowHeartbeat = s.optSlowHeartbeat,
+                    hideCoreGuiAndReassert3d = s.optHideCoreGuiAndReassert3d
                 )
                 _autoexecFolders.value = installRes.updatedFolders
 
@@ -1373,7 +1376,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             potatoMode = s.optPotatoMode,
             periodicGc = s.optPeriodicGc,
             stripTexturesAndClothing = s.optStripTexturesAndClothing,
-            stripWorldLighting = s.optStripWorldLighting
+            stripWorldLighting = s.optStripWorldLighting,
+            slowHeartbeat = s.optSlowHeartbeat,
+            hideCoreGuiAndReassert3d = s.optHideCoreGuiAndReassert3d
         )
         val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("rejoin_heartbeat_txt", script))
@@ -1442,7 +1447,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             remoteCfg.optPotatoMode != s.optPotatoMode ||
                             remoteCfg.optPeriodicGc != s.optPeriodicGc ||
                             remoteCfg.optStripTexturesAndClothing != s.optStripTexturesAndClothing ||
-                            remoteCfg.optStripWorldLighting != s.optStripWorldLighting
+                            remoteCfg.optStripWorldLighting != s.optStripWorldLighting ||
+                            remoteCfg.optSlowHeartbeat != s.optSlowHeartbeat ||
+                            remoteCfg.optHideCoreGuiAndReassert3d != s.optHideCoreGuiAndReassert3d
                         val incomingPlaceId = remoteCfg.defaultPlaceId.filter { it.isDigit() }.take(32)
                         val incomingVipLink = remoteCfg.defaultVipLink.trim().take(512)
                         repository.updateSettings { current ->
@@ -2692,7 +2699,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (stopAndRescan) {
                     _apkInstallProgress.value = "กำลังปิดตัวโคลนก่อนติดตั้ง..."
-                    if (isWatchdogRunning.value) {
+                    if (isWatchdogRunning.value || isOpenOnlyRunning.value) {
                         WatchdogForegroundService.stopWatchdog(appContext)
                     } else {
                         val existingPkgs = accounts.value.map { it.packageName }
@@ -2735,7 +2742,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (stopAndRescan) {
                     _apkInstallProgress.value = "กำลังปิดตัวโคลนก่อนติดตั้ง..."
-                    if (isWatchdogRunning.value) {
+                    if (isWatchdogRunning.value || isOpenOnlyRunning.value) {
                         WatchdogForegroundService.stopWatchdog(appContext)
                     } else {
                         val existingPkgs = accounts.value.map { it.packageName }

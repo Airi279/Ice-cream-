@@ -78,6 +78,9 @@ object RootVirtualDisplayDaemon {
     @Volatile
     private var targetAppPkg: String = ""
 
+    @Volatile
+    private var activeServer: ServerSocket? = null
+
     private val running = AtomicBoolean(true)
     private val sessions = ConcurrentHashMap<String, DisplaySession>()
     // Cached game-window crop rects from `dumpsys window windows` (shared across displays, 3s TTL)
@@ -405,6 +408,7 @@ object RootVirtualDisplayDaemon {
                     s.reuseAddress = true
                     s.bind(java.net.InetSocketAddress(loopbackIpv4, candidate), 64)
                     server = s
+                    activeServer = s
                     boundPort = candidate
                     break
                 } catch (be: java.net.BindException) {
@@ -441,6 +445,7 @@ object RootVirtualDisplayDaemon {
             } catch (_: Throwable) {
             }
             try {
+                activeServer = null
                 server?.close()
             } catch (_: Throwable) {
             }
@@ -497,6 +502,9 @@ object RootVirtualDisplayDaemon {
                         return
                     }
                     val res = synchronized(createLock) {
+                        if (!running.get()) {
+                            return@synchronized "ERR shutting_down"
+                        }
                         val existing = sessions[key]
                         if (existing != null && existing.displayId > 0) {
                             if (existing.isAlive() && existing.width == w && existing.height == h && existing.dpi == dpi) {
@@ -512,14 +520,20 @@ object RootVirtualDisplayDaemon {
 
                 "DESTROY" -> {
                     val key = parts.getOrNull(1).orEmpty()
-                    val removed = sessions.remove(key)
+                    val removed = synchronized(createLock) {
+                        sessions.remove(key)
+                    }
                     removed?.close()
                     writeLine(output, "OK")
                 }
 
                 "DESTROY_ALL" -> {
-                    sessions.values.forEach { it.close() }
-                    sessions.clear()
+                    val toClose = synchronized(createLock) {
+                        val list = sessions.values.toList()
+                        sessions.clear()
+                        list
+                    }
+                    toClose.forEach { it.close() }
                     writeLine(output, "OK")
                 }
 
@@ -660,9 +674,17 @@ object RootVirtualDisplayDaemon {
 
                 "SHUTDOWN" -> {
                     writeLine(output, "OK")
-                    sessions.values.forEach { it.close() }
-                    sessions.clear()
-                    running.set(false)
+                    val toClose = synchronized(createLock) {
+                        running.set(false)
+                        val list = sessions.values.toList()
+                        sessions.clear()
+                        list
+                    }
+                    toClose.forEach { it.close() }
+                    try {
+                        activeServer?.close()
+                    } catch (_: Throwable) {
+                    }
                 }
 
                 else -> writeLine(output, "ERR unknown_cmd")
@@ -1572,11 +1594,28 @@ object RootVirtualDisplayDaemon {
 
     private fun execInput(vararg args: String): Boolean {
         val bin = if (java.io.File("/system/bin/input").exists()) "/system/bin/input" else "input"
+        var proc: Process? = null
         return try {
-            val cmd = arrayOf(bin) + args
-            val proc = Runtime.getRuntime().exec(cmd)
-            proc.waitFor() == 0
+            val pb = ProcessBuilder(listOf(bin) + args)
+                .redirectErrorStream(true)
+            val devNull = java.io.File("/dev/null")
+            if (devNull.exists()) {
+                pb.redirectOutput(devNull)
+            }
+            proc = pb.start()
+            runCatching { proc.outputStream.close() }
+            if (!devNull.exists()) {
+                runCatching { proc.inputStream.close() }
+            }
+            val finished = proc.waitFor(2L, java.util.concurrent.TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                false
+            } else {
+                proc.exitValue() == 0
+            }
         } catch (_: Throwable) {
+            runCatching { proc?.destroyForcibly() }
             false
         }
     }
