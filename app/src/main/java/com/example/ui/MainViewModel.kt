@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
@@ -35,6 +36,7 @@ import com.example.data.WorkerSlotState
 import com.example.data.WorkerStatusSnapshot
 import com.example.service.WatchdogForegroundService
 import com.example.service.WatchdogRuntimeHub
+import com.example.system.ApkInstallerHelper
 import com.example.system.AutoexecInstaller
 import com.example.system.CookieParser
 import com.example.system.CookieValidator
@@ -74,10 +76,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val vaultEntries: StateFlow<List<VaultAccountEntry>> = repository.vaultEntriesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    val cloudVaultEntries: StateFlow<List<VaultAccountEntry>> = repository.cloudVaultEntriesFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
     val workerSnapshots = WatchdogRuntimeHub.workerSnapshots
     val syncStatusText = WatchdogRuntimeHub.syncStatusText
 
     val isWatchdogRunning = WatchdogRuntimeHub.isWatchdogRunning
+    val isOpenOnlyRunning = WatchdogRuntimeHub.isOpenOnlyRunning
     val isServerRunning = WatchdogRuntimeHub.isServerRunning
     val isRooted = WatchdogRuntimeHub.isRooted
     val isLaunchingAll = WatchdogRuntimeHub.isLaunchingAll
@@ -93,6 +99,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val thumbnailTimestamps = WatchdogRuntimeHub.thumbnailTimestamps
     val virtualDisplayIds = WatchdogRuntimeHub.virtualDisplayIds
     val virtualDisplayStatus = WatchdogRuntimeHub.virtualDisplayStatus
+    val isPreviewPaused = WatchdogRuntimeHub.isPreviewPaused
 
     private val _nowMs = MutableStateFlow(System.currentTimeMillis())
     val nowMs: StateFlow<Long> = _nowMs.asStateFlow()
@@ -102,6 +109,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _hasAllFilesAccess = MutableStateFlow(AutoexecInstaller.hasAllFilesAccess())
     val hasAllFilesAccess: StateFlow<Boolean> = _hasAllFilesAccess.asStateFlow()
+
+    private val _isInstallingApk = MutableStateFlow(false)
+    val isInstallingApk: StateFlow<Boolean> = _isInstallingApk.asStateFlow()
+
+    private val _apkInstallProgress = MutableStateFlow<String?>(null)
+    val apkInstallProgress: StateFlow<String?> = _apkInstallProgress.asStateFlow()
 
     // Per-device cooldown so Master won't double-send while Worker is booting/consuming deliveries
     private val lastAutoFulfillByDevice = mutableMapOf<String, Long>()
@@ -286,6 +299,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun toggleOpenAllNoRejoin(): Boolean {
+        return if (isOpenOnlyRunning.value) {
+            WatchdogForegroundService.stopWatchdog(appContext)
+            emitMessage("สั่งปิดทุกจอแล้ว")
+            false
+        } else {
+            val enabledList = accounts.value.filter { it.enabled }
+            if (enabledList.isEmpty()) {
+                emitMessage("ยังไม่มีตัวโคลนที่เปิดใช้งาน กรุณาไปเพิ่มในแท็บจัดการบัญชี")
+                return false
+            }
+            WatchdogForegroundService.openAllNoRejoin(appContext, enabledList.map { it.packageName })
+            emitMessage("กำลังเปิด ${enabledList.size} จอ (ไม่รีจอยอัตโนมัติ)...")
+            true
+        }
+    }
+
     fun startAndLaunchAll(selectedPackages: List<String>? = null): Boolean {
         val enabledList = accounts.value.filter { it.enabled }
         if (enabledList.isEmpty()) {
@@ -340,7 +370,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopSingle(packageName: String) {
-        if (isWatchdogRunning.value) {
+        if (isWatchdogRunning.value || isOpenOnlyRunning.value) {
             WatchdogForegroundService.stopSingle(appContext, packageName)
             emitMessage("กำลังสั่งหยุด $packageName...")
         } else {
@@ -382,14 +412,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setUseVirtualDisplays(enabled: Boolean) {
         viewModelScope.launch {
             repository.updateSettings { it.copy(useVirtualDisplays = enabled) }
-            if (!enabled && WatchdogRuntimeHub.virtualDisplayIds.value.isNotEmpty()) {
-                WatchdogRuntimeHub.clearVirtualDisplayIds()
+            if (!enabled) {
+                if (WatchdogRuntimeHub.virtualDisplayIds.value.isNotEmpty()) {
+                    WatchdogRuntimeHub.clearVirtualDisplayIds()
+                    withContext(Dispatchers.IO) {
+                        VirtualDisplayManager.destroyAllDisplays()
+                    }
+                }
                 withContext(Dispatchers.IO) {
-                    VirtualDisplayManager.destroyAllDisplays()
+                    RootHelper.restoreOverlayAfterVirtual(appContext)
                 }
             }
             emitMessage(
-                if (enabled) "เปิดโหมด Virtual Display แล้ว (กด Start / Rejoin เพื่อย้ายจอเข้าแท็บรีจอย)"
+                if (enabled) "เปิดโหมด Virtual Display แล้ว (กด Start / เปิดจอ เพื่อเปิดลงจอเสมือน)"
                 else "สลับกลับโหมดหน้าต่างลอย (App Cloner) แล้ว"
             )
         }
@@ -404,10 +439,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun cycleVirtualDisplayResolution() {
+        val all = VirtualDisplayResolution.entries
+        val currentIdx = all.indexOf(settings.value.virtualDisplayResolution).coerceAtLeast(0)
+        val next = all[(currentIdx + 1) % all.size]
+        updateVirtualDisplayResolution(next)
+    }
+
+    fun togglePreviewPaused() {
+        val nextPaused = !WatchdogRuntimeHub.isPreviewPaused.value
+        WatchdogRuntimeHub.setPreviewPaused(nextPaused)
+        if (nextPaused) {
+            emitMessage("พักภาพพรีวิวแล้ว (ลดภาระเครื่อง • ระบบเฝ้าดูยังทำงานต่อ)")
+        } else {
+            emitMessage("เปิดภาพพรีวิวสดแล้ว กำลังดึงภาพล่าสุด...")
+            viewModelScope.launch(Dispatchers.IO) {
+                val vMap = WatchdogRuntimeHub.virtualDisplayIds.value
+                if (vMap.isNotEmpty()) {
+                    val captured = LinkedHashMap<String, Bitmap>(vMap.size)
+                    vMap.keys.forEach { pkg ->
+                        VirtualDisplayManager.fetchFrame(pkg, quality = 60)?.let { bmp ->
+                            captured[pkg] = bmp
+                        }
+                    }
+                    if (captured.isNotEmpty()) {
+                        WatchdogRuntimeHub.updateScreenThumbnails(captured)
+                    }
+                } else {
+                    captureThumbnailsNow()
+                }
+            }
+        }
+    }
+
     fun sendVirtualTap(packageName: String, normX: Float, normY: Float) {
-        val res = settings.value.virtualDisplayResolution
+        val (w, h, _) = RootHelper.resolveVirtualDisplaySize(
+            appContext,
+            settings.value.virtualDisplayResolution,
+            accounts.value.count { it.enabled }.coerceAtLeast(1)
+        )
         viewModelScope.launch(Dispatchers.IO) {
-            VirtualDisplayManager.sendTap(packageName, normX, normY, res.width, res.height)
+            VirtualDisplayManager.sendTap(packageName, normX, normY, w, h)
         }
     }
 
@@ -419,9 +491,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         normY2: Float,
         durationMs: Int = 220
     ) {
-        val res = settings.value.virtualDisplayResolution
+        val (w, h, _) = RootHelper.resolveVirtualDisplaySize(
+            appContext,
+            settings.value.virtualDisplayResolution,
+            accounts.value.count { it.enabled }.coerceAtLeast(1)
+        )
         viewModelScope.launch(Dispatchers.IO) {
-            VirtualDisplayManager.sendSwipe(packageName, normX1, normY1, normX2, normY2, durationMs, res.width, res.height)
+            VirtualDisplayManager.sendSwipe(packageName, normX1, normY1, normX2, normY2, durationMs, w, h)
         }
     }
 
@@ -510,7 +586,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         optFpsCapEnabled = enabled,
                         optPotatoMode = enabled,
                         optPeriodicGc = enabled,
-                        optClearCache = enabled,
+                        optClearCache = false,
                         optDisableAnimations = enabled,
                         optScaleDisplay = enabled,
                         optLightWatchdog = enabled,
@@ -527,8 +603,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val rooted = withContext(Dispatchers.IO) { RootHelper.isRooted() }
                 if (rooted) {
                     if (enabled) {
-                        val pkgs = accounts.value.map { it.packageName }
-                        RootHelper.clearCloneCaches(pkgs)
                         RootHelper.applySystemTweaks(
                             disableAnimations = true,
                             scaleDisplay = true,
@@ -1260,8 +1334,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearSavedCookie(packageName: String) {
         viewModelScope.launch {
-            repository.updateSavedCookie(packageName, "")
-            emitMessage("ล้างคุกกี้ที่บันทึกไว้ของ $packageName แล้ว")
+            val rooted = RootHelper.isRooted()
+            WatchdogRuntimeHub.setRooted(rooted)
+            if (rooted) {
+                RootHelper.forceStopAndClearCookie(appContext, packageName)
+                CookieValidator.invalidate(packageName)
+            }
+            if (WatchdogRuntimeHub.virtualDisplayIds.value.containsKey(packageName)) {
+                VirtualDisplayManager.destroyDisplay(packageName)
+                WatchdogRuntimeHub.removeVirtualDisplayId(packageName)
+            }
+            WatchdogRuntimeHub.removeScreenThumbnail(packageName)
+            repository.clearAccountSessionAfterLogout(packageName)
+            WatchdogRuntimeHub.clearRuntimeAfterLogout(packageName)
+            emitMessage(
+                if (rooted) "ล้างคุกกี้ในแอปโคลนและข้อมูลเซสชันของ $packageName แล้ว"
+                else "ล้างคุกกี้ที่บันทึกไว้ของ $packageName แล้ว"
+            )
         }
     }
 
@@ -1747,6 +1836,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val res = FirebaseVaultClient.enqueueCommand(s.firebaseDbUrl, s.syncPasscode, cmd)
                 res.onSuccess {
+                    if (targetId != "ANY" && chosenWorker != null) {
+                        val stamp = System.currentTimeMillis()
+                        val moved = entry.copy(
+                            category = VaultCategory.FARMING,
+                            assignedDevice = chosenWorker.deviceName,
+                            placeId = entry.placeId.ifBlank { defaultPlace },
+                            updatedAtMs = stamp
+                        )
+                        repository.updateVaultEntries { list ->
+                            list.map { if (it.id == entry.id) moved else it }
+                        }
+                        WatchdogRuntimeHub.setVaultEntries(repository.vaultEntriesFlow.first())
+                        FirebaseVaultClient.upsertAccount(s.firebaseDbUrl, s.syncPasscode, moved)
+                    }
                     emitMessage("ส่งคำสั่ง Deploy ${entry.displayName()} -> $targetLabel แล้ว")
                 }.onFailure { err ->
                     emitMessage("ส่งคำสั่ง Deploy ไม่สำเร็จ: ${err.message}")
@@ -1989,21 +2092,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _isBusy.value = true
             try {
                 var sent = 0
+                val assignedUpdates = mutableMapOf<String, Pair<String, String>>()
                 for (i in 0 until count) {
                     val entry = ready[i]
                     val targetDeviceId = slotQueue[i]
+                    val targetName = freeWorkers.firstOrNull { it.deviceId == targetDeviceId }?.deviceName ?: targetDeviceId
+                    val effectivePlace = entry.placeId.ifBlank { defaultPlace }
                     val cmd = RemoteCommand(
                         id = "cmd_${UUID.randomUUID().toString().replace("-", "").take(12)}",
                         action = RemoteCommand.ACTION_DEPLOY_ENTRY,
                         targetDeviceId = targetDeviceId,
                         entryId = entry.id,
-                        placeId = entry.placeId.ifBlank { defaultPlace },
+                        placeId = effectivePlace,
                         vipLink = s.defaultVipLink,
                         createdAtMs = System.currentTimeMillis() + i
                     )
-                    FirebaseVaultClient.pushDeliveryEntry(s.firebaseDbUrl, s.syncPasscode, targetDeviceId, entry)
-                    if (FirebaseVaultClient.enqueueCommand(s.firebaseDbUrl, s.syncPasscode, cmd).isSuccess) {
+                    if (FirebaseVaultClient.pushDeliveryEntry(s.firebaseDbUrl, s.syncPasscode, targetDeviceId, entry).isSuccess &&
+                        FirebaseVaultClient.enqueueCommand(s.firebaseDbUrl, s.syncPasscode, cmd).isSuccess
+                    ) {
+                        assignedUpdates[entry.id] = targetName to effectivePlace
                         sent++
+                    }
+                }
+                if (assignedUpdates.isNotEmpty()) {
+                    val stamp = System.currentTimeMillis()
+                    val current = repository.vaultEntriesFlow.first()
+                    val updated = current.map { item ->
+                        val assign = assignedUpdates[item.id]
+                        if (assign != null) {
+                            item.copy(
+                                category = VaultCategory.FARMING,
+                                assignedDevice = assign.first,
+                                placeId = assign.second.ifBlank { item.placeId },
+                                updatedAtMs = stamp
+                            )
+                        } else item
+                    }
+                    repository.replaceVaultEntries(updated)
+                    WatchdogRuntimeHub.setVaultEntries(updated)
+                    updated.filter { it.id in assignedUpdates.keys }.forEach { moved ->
+                        FirebaseVaultClient.upsertAccount(s.firebaseDbUrl, s.syncPasscode, moved)
                     }
                 }
                 emitMessage("ส่งคุกกี้ผ่านคิวชั่วคราวเข้าทุกจอว่างสำเร็จ $sent/$count จอแล้ว")
@@ -2024,7 +2152,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 emitMessage("กรุณาใส่รหัสห้องซิงก์ส่วนตัวก่อนส่งคุกกี้")
                 return@launch
             }
-            val need = worker.requestedSlots.coerceAtLeast(worker.freeSlots)
+            val need = if (worker.requestedSlots > 0) worker.requestedSlots else worker.freeSlots
             if (need <= 0) {
                 emitMessage("${worker.deviceName} ไม่มีจอว่างที่ต้องการคุกกี้เพิ่มเติม")
                 return@launch
@@ -2041,13 +2169,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _isBusy.value = true
             try {
                 var sent = 0
+                val sentIds = mutableMapOf<String, String>()
                 batch.forEach { entry ->
+                    val effectivePlace = entry.placeId.ifBlank { defaultPlace }
                     val payload = entry.copy(
-                        placeId = entry.placeId.ifBlank { defaultPlace },
+                        placeId = effectivePlace,
                         updatedAtMs = System.currentTimeMillis()
                     )
                     if (FirebaseVaultClient.pushDeliveryEntry(s.firebaseDbUrl, s.syncPasscode, worker.deviceId, payload).isSuccess) {
+                        sentIds[entry.id] = effectivePlace
                         sent++
+                    }
+                }
+                if (sentIds.isNotEmpty()) {
+                    val stamp = System.currentTimeMillis()
+                    val current = repository.vaultEntriesFlow.first()
+                    val updated = current.map { item ->
+                        val place = sentIds[item.id]
+                        if (place != null) {
+                            item.copy(
+                                category = VaultCategory.FARMING,
+                                assignedDevice = worker.deviceName,
+                                placeId = place.ifBlank { item.placeId },
+                                updatedAtMs = stamp
+                            )
+                        } else item
+                    }
+                    repository.replaceVaultEntries(updated)
+                    WatchdogRuntimeHub.setVaultEntries(updated)
+                    updated.filter { it.id in sentIds.keys }.forEach { moved ->
+                        FirebaseVaultClient.upsertAccount(s.firebaseDbUrl, s.syncPasscode, moved)
                     }
                 }
                 emitMessage("ส่งคุกกี้ตามคำขอ ${worker.deviceName} จำนวน $sent/$need ใบแล้ว (ลบอัตโนมัติหลังเครื่องรองรับ)")
@@ -2243,7 +2394,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             false
                         }
                         CookieValidator.invalidate(pkg)
-                        repository.updateActiveVaultBinding(pkg, "", "")
+                        repository.clearAccountSessionAfterLogout(pkg)
                         WatchdogRuntimeHub.clearRuntimeAfterLogout(pkg)
                         if (entryIdToRelease.isNotBlank()) {
                             releaseVaultEntryToReadyWhenIdle(entryIdToRelease, settings)
@@ -2271,7 +2422,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 clearedCount++
                             }
                             CookieValidator.invalidate(pkg)
-                            repository.updateActiveVaultBinding(pkg, "", "")
+                            repository.clearAccountSessionAfterLogout(pkg)
                             WatchdogRuntimeHub.clearRuntimeAfterLogout(pkg)
                             if (entryIdToRelease.isNotBlank()) {
                                 releaseVaultEntryToReadyWhenIdle(entryIdToRelease, settings)
@@ -2378,6 +2529,237 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             snapshot = snapshot
         ).onSuccess {
             WatchdogRuntimeHub.setSyncStatusText("ซิงก์หลังล็อกเอาต์แล้ว ($deviceName • ว่าง $freeSlots/${enabledAccounts.size})")
+        }
+    }
+
+    // --- Separate Local Cloud/Worker Cookie Vault (never synced or mixed with Master vault) ---
+
+    fun addCloudVaultBulk(rawText: String, targetCategory: VaultCategory) {
+        val parsed = CookieParser.parseVaultEntries(rawText, targetCategory)
+        if (parsed.isEmpty()) {
+            emitMessage("ไม่พบคุกกี้ที่ถูกต้องในข้อความที่วาง (รองรับ id:pass:cookie หรือ cookie ล้วน)")
+            return
+        }
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val existingCookies = repository.cloudVaultEntriesFlow.first().map { it.cookie }.toSet()
+                val newEntries = parsed.filterNot { it.cookie in existingCookies }
+                if (newEntries.isEmpty()) {
+                    emitMessage("รายการคุกกี้ทั้งหมดมีอยู่ในคลังเครื่องคลาวด์แล้ว")
+                    return@launch
+                }
+                repository.updateCloudVaultEntries { current -> newEntries + current }
+                emitMessage("เพิ่ม ${newEntries.size} ไอดีเข้าคลังเครื่องคลาวด์ '${targetCategory.label}' แล้ว (แยกจาก Master)")
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun moveCloudVaultCategory(entry: VaultAccountEntry, targetCategory: VaultCategory) {
+        viewModelScope.launch {
+            val updatedEntry = entry.copy(
+                category = targetCategory,
+                assignedDevice = if (targetCategory == VaultCategory.READY || targetCategory == VaultCategory.INVALID) "" else entry.assignedDevice,
+                assignedPackage = if (targetCategory == VaultCategory.READY || targetCategory == VaultCategory.INVALID) "" else entry.assignedPackage,
+                updatedAtMs = System.currentTimeMillis()
+            )
+            repository.updateCloudVaultEntries { list ->
+                list.map { if (it.id == entry.id) updatedEntry else it }
+            }
+            emitMessage("ย้าย ${entry.displayName()} ในคลังเครื่องคลาวด์ไป '${targetCategory.label}' แล้ว")
+        }
+    }
+
+    fun deleteCloudVaultEntry(entry: VaultAccountEntry) {
+        viewModelScope.launch {
+            repository.updateCloudVaultEntries { list -> list.filterNot { it.id == entry.id } }
+            emitMessage("ลบ ${entry.displayName()} ออกจากคลังเครื่องคลาวด์แล้ว")
+        }
+    }
+
+    fun clearCloudVaultCategory(category: VaultCategory) {
+        viewModelScope.launch {
+            val toDelete = cloudVaultEntries.value.filter { it.category == category }
+            if (toDelete.isEmpty()) return@launch
+            repository.updateCloudVaultEntries { list -> list.filterNot { it.category == category } }
+            emitMessage("ล้าง ${toDelete.size} ไอดีในคลังเครื่องคลาวด์หมวด '${category.label}' แล้ว")
+        }
+    }
+
+    fun copyCloudVaultCategoryAll(category: VaultCategory) {
+        val list = cloudVaultEntries.value.filter { it.category == category }
+        if (list.isEmpty()) {
+            emitMessage("ไม่มีรายการให้คัดลอกในคลังเครื่องคลาวด์หมวด '${category.label}'")
+            return
+        }
+        val text = list.joinToString("\n") { it.toRawLine() }
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("cloud_vault_${category.key}", text))
+        emitMessage("คัดลอกทั้งหมด ${list.size} ไอดีจากคลังเครื่องคลาวด์หมวด '${category.label}' แล้ว")
+    }
+
+    fun deployCloudVaultEntryLocally(entry: VaultAccountEntry) {
+        viewModelScope.launch {
+            val rooted = RootHelper.isRooted()
+            WatchdogRuntimeHub.setRooted(rooted)
+            if (!rooted) {
+                emitMessage("ต้องใช้สิทธิ์ Root เพื่อใส่คุกกี้ลงจอโคลนในเครื่อง")
+                return@launch
+            }
+            val enabled = repository.accountsFlow.first().filter { it.enabled }
+            val runtimeMap = WatchdogRuntimeHub.runtimeStates.value
+            val targetAcc = enabled.firstOrNull { acc ->
+                val st = runtimeMap[acc.packageName]?.status ?: CloneStatus.DISCONNECTED
+                acc.activeVaultEntryId.isBlank() &&
+                    st != CloneStatus.IN_GAME &&
+                    st != CloneStatus.WAITING
+            }
+            if (targetAcc == null) {
+                emitMessage("ยังไม่มีจอโคลนว่างในเครื่องนี้")
+                return@launch
+            }
+            _isBusy.value = true
+            try {
+                val res = RootHelper.injectRobloSecurityCookie(appContext, targetAcc.packageName, entry.cookie)
+                if (!res.success) {
+                    emitMessage("ใส่คุกกี้ไม่สำเร็จ: ${res.message}")
+                    return@launch
+                }
+                CookieValidator.invalidate(targetAcc.packageName)
+                WatchdogRuntimeHub.clearRuntimeForCookieSwap(targetAcc.packageName)
+                val localDeviceName = settings.value.deviceName.ifBlank { "Cloud-01" }
+                repository.clearAccountSessionAfterLogout(targetAcc.packageName)
+                repository.updateActiveVaultBinding(targetAcc.packageName, entry.id, "")
+                val moved = entry.copy(
+                    category = VaultCategory.FARMING,
+                    assignedDevice = localDeviceName,
+                    assignedPackage = targetAcc.packageName,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+                repository.updateCloudVaultEntries { list ->
+                    list.map { if (it.id == entry.id) moved else it }
+                }
+                emitMessage("ใส่คุกกี้ ${entry.displayName()} ลง ${targetAcc.displayLabel} แล้ว")
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun logoutCloudVaultEntryLocally(entry: VaultAccountEntry) {
+        viewModelScope.launch {
+            val currentAccounts = repository.accountsFlow.first()
+            val targetAcc = when {
+                entry.assignedPackage.isNotBlank() -> currentAccounts.firstOrNull { it.packageName == entry.assignedPackage }
+                else -> currentAccounts.firstOrNull { it.activeVaultEntryId == entry.id }
+            }
+            if (targetAcc != null) {
+                val pkg = targetAcc.packageName
+                if (RootHelper.isRooted()) {
+                    RootHelper.forceStopAndClearCookie(appContext, pkg)
+                }
+                CookieValidator.invalidate(pkg)
+                repository.clearAccountSessionAfterLogout(pkg)
+                WatchdogRuntimeHub.clearRuntimeAfterLogout(pkg)
+            }
+            val released = entry.copy(
+                category = VaultCategory.READY,
+                assignedDevice = "",
+                assignedPackage = "",
+                updatedAtMs = System.currentTimeMillis()
+            )
+            repository.updateCloudVaultEntries { list ->
+                list.map { if (it.id == entry.id) released else it }
+            }
+            emitMessage("ล็อกเอาต์ ${entry.displayName()} และย้ายกลับ 'พร้อมใช้งาน' ในคลังเครื่องคลาวด์แล้ว")
+        }
+    }
+
+    fun installApksFromUris(uris: List<Uri>, stopAndRescan: Boolean, uninstallFirst: Boolean = false) {
+        if (_isInstallingApk.value || uris.isEmpty()) return
+        viewModelScope.launch {
+            _isInstallingApk.value = true
+            _apkInstallProgress.value = "กำลังตรวจสอบสิทธิ์ Root..."
+            try {
+                val rooted = isRooted.value ?: RootHelper.isRooted().also { WatchdogRuntimeHub.setRooted(it) }
+                if (!rooted) {
+                    val msg = "ต้องใช้สิทธิ์ Root (su) เพื่อติดตั้ง APK แบบเงียบเข้ากับระบบรีจอย"
+                    _apkInstallProgress.value = msg
+                    emitMessage(msg)
+                    return@launch
+                }
+                if (stopAndRescan) {
+                    _apkInstallProgress.value = "กำลังปิดตัวโคลนก่อนติดตั้ง..."
+                    if (isWatchdogRunning.value) {
+                        WatchdogForegroundService.stopWatchdog(appContext)
+                    } else {
+                        val existingPkgs = accounts.value.map { it.packageName }
+                        if (existingPkgs.isNotEmpty()) {
+                            RootHelper.forceStopPackages(existingPkgs)
+                        }
+                    }
+                }
+                val result = ApkInstallerHelper.installFromUris(
+                    context = appContext,
+                    uris = uris,
+                    uninstallBeforeInstall = uninstallFirst
+                ) { status ->
+                    _apkInstallProgress.value = status
+                }
+                _apkInstallProgress.value = result.message
+                WatchdogRuntimeHub.addLog("APK", result.message, isError = result.succeeded == 0)
+                emitMessage(result.message)
+                if (stopAndRescan && result.succeeded > 0) {
+                    scanRobloxClones(autoTriggered = false)
+                }
+            } finally {
+                _isInstallingApk.value = false
+            }
+        }
+    }
+
+    fun downloadAndInstallApkFromUrl(url: String, stopAndRescan: Boolean, uninstallFirst: Boolean = false) {
+        if (_isInstallingApk.value || url.isBlank()) return
+        viewModelScope.launch {
+            _isInstallingApk.value = true
+            _apkInstallProgress.value = "กำลังตรวจสอบสิทธิ์ Root..."
+            try {
+                val rooted = isRooted.value ?: RootHelper.isRooted().also { WatchdogRuntimeHub.setRooted(it) }
+                if (!rooted) {
+                    val msg = "ต้องใช้สิทธิ์ Root (su) เพื่อดาวน์โหลดและติดตั้ง APK"
+                    _apkInstallProgress.value = msg
+                    emitMessage(msg)
+                    return@launch
+                }
+                if (stopAndRescan) {
+                    _apkInstallProgress.value = "กำลังปิดตัวโคลนก่อนติดตั้ง..."
+                    if (isWatchdogRunning.value) {
+                        WatchdogForegroundService.stopWatchdog(appContext)
+                    } else {
+                        val existingPkgs = accounts.value.map { it.packageName }
+                        if (existingPkgs.isNotEmpty()) {
+                            RootHelper.forceStopPackages(existingPkgs)
+                        }
+                    }
+                }
+                val result = ApkInstallerHelper.downloadAndInstallFromUrl(
+                    context = appContext,
+                    rawUrl = url,
+                    uninstallBeforeInstall = uninstallFirst
+                ) { status ->
+                    _apkInstallProgress.value = status
+                }
+                _apkInstallProgress.value = result.message
+                WatchdogRuntimeHub.addLog("APK", result.message, isError = result.succeeded == 0)
+                emitMessage(result.message)
+                if (stopAndRescan && result.succeeded > 0) {
+                    scanRobloxClones(autoTriggered = false)
+                }
+            } finally {
+                _isInstallingApk.value = false
+            }
         }
     }
 

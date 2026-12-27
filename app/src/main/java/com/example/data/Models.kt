@@ -48,6 +48,7 @@ enum class VirtualDisplayResolution(
     val label: String,
     val hint: String
 ) {
+    MATCH_TILE("match_tile", 0, 0, 0, "เท่าเรียงจอ", "พอดีช่อง"),
     HD_640("640x360", 640, 360, 160, "640×360", "มาตรฐาน"),
     MD_480("480x270", 480, 270, 120, "480×270", "ประหยัด"),
     LD_320("320x180", 320, 180, 100, "320×180", "ต่ำสุด");
@@ -190,10 +191,10 @@ data class RemoteCloudConfig(
     val ultraLowMode: Boolean = true,
     val optDisable3dRender: Boolean = true,
     val optFpsCapEnabled: Boolean = true,
-    val optFpsCapValue: Int = 5,
+    val optFpsCapValue: Int = 15,
     val optPotatoMode: Boolean = true,
     val optPeriodicGc: Boolean = true,
-    val optClearCache: Boolean = true,
+    val optClearCache: Boolean = false,
     val optDisableAnimations: Boolean = true,
     val optScaleDisplay: Boolean = false,
     val optDisplayDpi: Int = 400,
@@ -228,7 +229,7 @@ data class WatchdogSettings(
     val ultraLowMode: Boolean = false,
     val optDisable3dRender: Boolean = false,
     val optFpsCapEnabled: Boolean = false,
-    val optFpsCapValue: Int = 5,
+    val optFpsCapValue: Int = 15,
     val optPotatoMode: Boolean = false,
     val optPeriodicGc: Boolean = false,
     val optClearCache: Boolean = false,

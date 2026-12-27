@@ -30,6 +30,7 @@ import com.example.data.RemoteCommand
 import com.example.data.SystemStatsSnapshot
 import com.example.data.VaultAccountEntry
 import com.example.data.VaultCategory
+import com.example.data.VirtualDisplayResolution
 import com.example.data.WatchdogSettings
 import com.example.data.WorkerSlotState
 import com.example.data.WorkerStatusSnapshot
@@ -62,6 +63,7 @@ class WatchdogForegroundService : Service() {
 
         const val ACTION_START = "com.example.action.START_WATCHDOG"
         const val ACTION_START_AND_LAUNCH = "com.example.action.START_AND_LAUNCH_ALL"
+        const val ACTION_OPEN_ALL_NO_REJOIN = "com.example.action.OPEN_ALL_NO_REJOIN"
         const val ACTION_STOP = "com.example.action.STOP_WATCHDOG"
         const val ACTION_LAUNCH_ALL = "com.example.action.LAUNCH_ALL"
         const val ACTION_REJOIN_ONE = "com.example.action.REJOIN_ONE"
@@ -77,6 +79,15 @@ class WatchdogForegroundService : Service() {
         fun startAndLaunchAll(context: Context, selectedPackages: List<String>? = null) {
             dispatch(context, Intent(context, WatchdogForegroundService::class.java).apply {
                 action = ACTION_START_AND_LAUNCH
+                if (selectedPackages != null) {
+                    putStringArrayListExtra(EXTRA_SELECTED_PACKAGES, ArrayList(selectedPackages))
+                }
+            })
+        }
+
+        fun openAllNoRejoin(context: Context, selectedPackages: List<String>? = null) {
+            dispatch(context, Intent(context, WatchdogForegroundService::class.java).apply {
+                action = ACTION_OPEN_ALL_NO_REJOIN
                 if (selectedPackages != null) {
                     putStringArrayListExtra(EXTRA_SELECTED_PACKAGES, ArrayList(selectedPackages))
                 }
@@ -177,6 +188,9 @@ class WatchdogForegroundService : Service() {
     private var cachedRamTotalMb: Long? = null
     private var cachedTempCelsius: Float? = null
     private var lastThumbnailCaptureMs = 0L
+    private var lastVirtualThumbPollMs = 0L
+    private var lastCloneMetricsSampleMs = 0L
+    private var virtualDisplaysSyncedOnStart = false
     private var lastProcSampleMap: Map<String, RootHelper.RawProcSample> = emptyMap()
     private var lastProcTotalCpuTicks = 0L
     private var animTweaksApplied = false
@@ -189,7 +203,7 @@ class WatchdogForegroundService : Service() {
     private val forcedDisconnectPackages: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private val activeRejoinPackages: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private val lastLaunchAttemptMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
-    private val autoRejoinCooldownMs = 8_000L
+    private val autoRejoinCooldownMs = 25_000L
     private var wakeLock: PowerManager.WakeLock? = null
     private var keepAliveTweaksApplied = false
     private var lastStaleCleanupMs = 0L
@@ -292,8 +306,8 @@ class WatchdogForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopWatchdogLoop()
-                WatchdogRuntimeHub.addLog("SYSTEM", "หยุดระบบเฝ้าดู Ice Cream แล้ว")
+                stopWatchdogLoop(destroyVirtualDisplays = true, forceStopClones = true)
+                WatchdogRuntimeHub.addLog("SYSTEM", "หยุดระบบเฝ้าดูและสั่งปิดทุกตัวโคลนแล้ว")
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
@@ -303,10 +317,30 @@ class WatchdogForegroundService : Service() {
                 val selected = intent.getStringArrayListExtra(EXTRA_SELECTED_PACKAGES)
                 activeLaunchPackages = selected?.takeIf { it.isNotEmpty() }?.toSet()
                 WatchdogRuntimeHub.clearAllManuallyStopped()
+                WatchdogRuntimeHub.setOpenOnlyRunning(false)
                 ensureForegroundAndServer()
                 startWatchdogLoop(skipInitialTile = true)
                 startOverlayTicker()
                 startWorkerSyncLoop()
+                triggerLaunchAll(selected)
+            }
+
+            ACTION_OPEN_ALL_NO_REJOIN -> {
+                val selected = intent.getStringArrayListExtra(EXTRA_SELECTED_PACKAGES)
+                activeLaunchPackages = selected?.takeIf { it.isNotEmpty() }?.toSet()
+                WatchdogRuntimeHub.clearAllManuallyStopped()
+                watchdogJob?.cancel()
+                watchdogJob = null
+                workerSyncJob?.cancel()
+                workerSyncJob = null
+                WatchdogRuntimeHub.setWatchdogRunning(false)
+                WatchdogRuntimeHub.setOpenOnlyRunning(true)
+                WatchdogRuntimeHub.updateActiveCheck("โหมดเปิดจอ (ไม่รีจอย)")
+                acquireWakeLock()
+                ensureForegroundAndServer()
+                startOverlayTicker()
+                updateNotification("เปิดจออย่างเดียว • ไม่รีจอยอัตโนมัติ")
+                WatchdogRuntimeHub.addLog("SYSTEM", "เปิดจออย่างเดียว (ไม่รีจอยอัตโนมัติ)")
                 triggerLaunchAll(selected)
             }
 
@@ -322,6 +356,7 @@ class WatchdogForegroundService : Service() {
 
             ACTION_REJOIN_ONE -> {
                 ensureForegroundAndServer()
+                startOverlayTicker()
                 val pkg = intent.getStringExtra(EXTRA_PACKAGE_NAME).orEmpty()
                 val forceRestart = intent.getBooleanExtra(EXTRA_FORCE_RESTART, false)
                 val clearCookieState = intent.getBooleanExtra(EXTRA_CLEAR_COOKIE_STATE, false)
@@ -370,6 +405,7 @@ class WatchdogForegroundService : Service() {
             }
 
             else -> {
+                WatchdogRuntimeHub.setOpenOnlyRunning(false)
                 ensureForegroundAndServer()
                 startWatchdogLoop()
                 startOverlayTicker()
@@ -380,8 +416,8 @@ class WatchdogForegroundService : Service() {
     }
 
     private fun closeOverlayAndReturnToApp() {
-        stopWatchdogLoop()
-        WatchdogRuntimeHub.addLog("SYSTEM", "ปิดหน้าต่างสถานะและกลับเข้าหน้าหลัก Ice Cream")
+        stopWatchdogLoop(destroyVirtualDisplays = true, forceStopClones = true)
+        WatchdogRuntimeHub.addLog("SYSTEM", "ปิดหน้าต่างสถานะ ปิดทุกตัวโคลน และกลับเข้าหน้าหลัก Ice Cream")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
 
@@ -448,6 +484,22 @@ class WatchdogForegroundService : Service() {
         wakeLock = null
     }
 
+    private suspend fun syncExistingVirtualDisplays(settings: WatchdogSettings, rooted: Boolean) {
+        if (!rooted || !settings.useVirtualDisplays) return
+        val existing = VirtualDisplayManager.listDisplays(applicationContext)
+        if (existing.isEmpty()) return
+        val accounts = repository.accountsFlow.first()
+        val keyToPkg = accounts.associateBy { it.packageName.replace(Regex("[^A-Za-z0-9._-]"), "_") }
+        val recovered = LinkedHashMap<String, Int>(existing.size)
+        existing.forEach { (key, displayId) ->
+            val pkg = keyToPkg[key]?.packageName ?: key
+            recovered[pkg] = displayId
+        }
+        val merged = WatchdogRuntimeHub.virtualDisplayIds.value + recovered
+        WatchdogRuntimeHub.replaceVirtualDisplayIds(merged)
+        WatchdogRuntimeHub.addLog("VDISP", "เชื่อมต่อกลับหา Virtual Display เดิม ${recovered.size} จอสำเร็จ")
+    }
+
     private fun startOverlayTicker() {
         if (overlayTickerJob?.isActive == true) return
         overlayTickerJob = serviceScope.launch {
@@ -457,15 +509,22 @@ class WatchdogForegroundService : Service() {
                     if (WatchdogRuntimeHub.isOverlayShowing.value) {
                         pushOverlayRowsSnapshot()
                     }
-                    // Poll live frames for any active Virtual Displays so the Sessions grid stays live
-                    // (skip the package currently open in VirtualScreenViewerDialog to avoid socket contention)
+                    // Poll live Virtual Display frames ONLY when the app UI is visible and screen is on
+                    // (prevents background JPEG compression, Bitmap churn, and OOM when running 10-20+ clones)
                     val vMap = WatchdogRuntimeHub.virtualDisplayIds.value
                     val viewerPkg = VirtualDisplayManager.activeViewerPackage
-                    if (vMap.isNotEmpty()) {
+                    val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    val screenInteractive = pm?.isInteractive != false
+                    val appVisible = WatchdogRuntimeHub.isAppInForeground.value
+                    val previewPaused = WatchdogRuntimeHub.isPreviewPaused.value
+                    val frameIntervalMs = if (slowStats) 4_000L else 2_500L
+                    val now = System.currentTimeMillis()
+                    if (appVisible && screenInteractive && !previewPaused && vMap.isNotEmpty() && (now - lastVirtualThumbPollMs) >= frameIntervalMs) {
+                        lastVirtualThumbPollMs = now
                         val captured = LinkedHashMap<String, android.graphics.Bitmap>(vMap.size)
                         vMap.keys.forEach { pkg ->
                             if (pkg == viewerPkg) return@forEach
-                            VirtualDisplayManager.fetchFrame(pkg, quality = 60)?.let { bmp ->
+                            VirtualDisplayManager.fetchFrame(pkg, quality = 55)?.let { bmp ->
                                 captured[pkg] = bmp
                             }
                         }
@@ -473,7 +532,7 @@ class WatchdogForegroundService : Service() {
                             WatchdogRuntimeHub.updateScreenThumbnails(captured)
                         }
                     }
-                    delay(if (slowStats) 2_500L else 1_200L)
+                    delay(if (slowStats) 2_500L else 1_500L)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (_: Exception) {
@@ -679,6 +738,7 @@ class WatchdogForegroundService : Service() {
         val settings = repository.settingsFlow.first()
         val vMap = WatchdogRuntimeHub.virtualDisplayIds.value
         if (settings.useVirtualDisplays || vMap.isNotEmpty()) {
+            if (!force && WatchdogRuntimeHub.isPreviewPaused.value) return
             val viewerPkg = VirtualDisplayManager.activeViewerPackage
             if (vMap.isNotEmpty()) {
                 val captured = LinkedHashMap<String, android.graphics.Bitmap>(vMap.size)
@@ -763,7 +823,11 @@ class WatchdogForegroundService : Service() {
                         WatchdogRuntimeHub.addLog("OPT", "ล็อกหน้าจอแนวนอนค้างไว้แล้ว (จะคืนค่าเมื่อกดหยุด)")
                     }
                 }
-                if (!skipInitialTile && initialRooted && initialSettings.autoTileWindows && !WatchdogRuntimeHub.isLaunchingAll.value) {
+                if (initialRooted && initialSettings.useVirtualDisplays && !virtualDisplaysSyncedOnStart) {
+                    virtualDisplaysSyncedOnStart = true
+                    syncExistingVirtualDisplays(initialSettings, initialRooted)
+                }
+                if (!skipInitialTile && initialRooted && (initialSettings.autoTileWindows || initialSettings.useVirtualDisplays) && !WatchdogRuntimeHub.isLaunchingAll.value) {
                     val enabledPkgs = repository.accountsFlow.first().filter { it.enabled }.map { it.packageName }
                     RootHelper.disableFreeformWindowSupport()
                     RootHelper.clearStuckFreeformTasks(enabledPkgs)
@@ -850,7 +914,7 @@ class WatchdogForegroundService : Service() {
                     emptyList()
                 }
 
-                val runningSnapshot = if (rooted && settings.checkMethod != CheckMethod.HEARTBEAT) {
+                val runningSnapshot = if (rooted) {
                     RootHelper.getRunningPackages(accounts.map { it.packageName })
                 } else {
                     null
@@ -858,6 +922,7 @@ class WatchdogForegroundService : Service() {
 
                 var onlineCount = 0
                 var initialStatePopulated = false
+                var autoRejoinedThisTick = false
                 accounts.forEachIndexed { idx, account ->
                     try {
                         val prevStatus = WatchdogRuntimeHub.runtimeStates.value[account.packageName]?.status
@@ -884,6 +949,7 @@ class WatchdogForegroundService : Service() {
                                 if (WatchdogRuntimeHub.isWatchdogRunning.value &&
                                     (account.placeId.isNotBlank() || account.vipLink.isNotBlank()) &&
                                     !WatchdogRuntimeHub.isLaunchingAll.value &&
+                                    !autoRejoinedThisTick &&
                                     !WatchdogRuntimeHub.manuallyStoppedPackages.value.contains(account.packageName)
                                 ) {
                                     val nowMs = System.currentTimeMillis()
@@ -908,6 +974,7 @@ class WatchdogForegroundService : Service() {
                                             rooted = rooted
                                         )
                                         if (launched) {
+                                            autoRejoinedThisTick = true
                                             delay(settings.launchDelaySec * 1000L)
                                         }
                                     }
@@ -930,7 +997,16 @@ class WatchdogForegroundService : Service() {
                     pushWorkerSnapshotIfNeeded(settings)
                 }
 
-                sampleCloneResourceMetrics(accounts, rooted)
+                val metricsNowMs = System.currentTimeMillis()
+                val metricsIntervalMs = when {
+                    settings.optLightWatchdog -> 30_000L
+                    !WatchdogRuntimeHub.isAppInForeground.value && !WatchdogRuntimeHub.isOverlayShowing.value -> 60_000L
+                    else -> 15_000L
+                }
+                if ((metricsNowMs - lastCloneMetricsSampleMs) >= metricsIntervalMs) {
+                    lastCloneMetricsSampleMs = metricsNowMs
+                    sampleCloneResourceMetrics(accounts, rooted)
+                }
                 maybeCaptureThumbnails(force = false)
                 pushOverlayRowsSnapshot()
 
@@ -958,8 +1034,12 @@ class WatchdogForegroundService : Service() {
         }
     }
 
-    private fun stopWatchdogLoop() {
+    private fun stopWatchdogLoop(
+        destroyVirtualDisplays: Boolean = true,
+        forceStopClones: Boolean = false
+    ) {
         WatchdogRuntimeHub.setWatchdogRunning(false)
+        WatchdogRuntimeHub.setOpenOnlyRunning(false)
         val needRestoreDisplay = displayTweaksApplied
         val needRestoreAnim = animTweaksApplied
         val needRestoreRefresh = refreshRateApplied
@@ -969,6 +1049,9 @@ class WatchdogForegroundService : Service() {
         refreshRateApplied = false
         landscapeLockedByWatchdog = false
         cacheClearedForOpt = false
+        virtualDisplaysSyncedOnStart = false
+        lastCloneMetricsSampleMs = 0L
+        lastVirtualThumbPollMs = 0L
         forcedDisconnectPackages.clear()
         activeRejoinPackages.clear()
         lastLaunchAttemptMs.clear()
@@ -977,10 +1060,43 @@ class WatchdogForegroundService : Service() {
         lastProcSampleMap = emptyMap()
         lastProcTotalCpuTicks = 0L
         activeLaunchPackages = null
-        if (WatchdogRuntimeHub.virtualDisplayIds.value.isNotEmpty()) {
+        val trackedVdPkgs = WatchdogRuntimeHub.virtualDisplayIds.value.keys.toList()
+        val hadVirtualDisplays = destroyVirtualDisplays && trackedVdPkgs.isNotEmpty()
+        if (hadVirtualDisplays) {
             WatchdogRuntimeHub.clearVirtualDisplayIds()
+        }
+        if (forceStopClones || hadVirtualDisplays) {
+            val repoRef = repository
+            val wasRooted = WatchdogRuntimeHub.isRooted.value
             CoroutineScope(Dispatchers.IO).launch {
-                runCatching { VirtualDisplayManager.destroyAllDisplays() }
+                if (forceStopClones) {
+                    val savedPkgs = runCatching {
+                        repoRef.accountsFlow.first().map { it.packageName }
+                    }.getOrDefault(emptyList())
+                    val allPkgs = (savedPkgs + trackedVdPkgs).distinct()
+                    if (allPkgs.isNotEmpty()) {
+                        allPkgs.forEach { pkg ->
+                            WatchdogRuntimeHub.updateRuntimeState(
+                                packageName = pkg,
+                                status = CloneStatus.DISCONNECTED,
+                                processRunning = false
+                            )
+                        }
+                        if (wasRooted != false) {
+                            val stoppedCount = runCatching {
+                                RootHelper.forceStopPackages(allPkgs)
+                            }.getOrDefault(0)
+                            WatchdogRuntimeHub.addLog("SYSTEM", "ปิดตัวโคลนทั้งหมดแล้ว ($stoppedCount/${allPkgs.size} ตัว)")
+                        }
+                    }
+                }
+                // Destroy Virtual Displays after force-stopping clones so they do not flash onto Display 0
+                if (hadVirtualDisplays) {
+                    runCatching { VirtualDisplayManager.destroyAllDisplays() }
+                }
+                if (forceStopClones && wasRooted != false) {
+                    runCatching { RootHelper.restoreOverlayAfterVirtual(applicationContext) }
+                }
             }
         }
         if (needRestoreDisplay || needRestoreAnim || needRestoreRefresh || needRestoreRotation) {
@@ -1067,7 +1183,7 @@ class WatchdogForegroundService : Service() {
             else -> when (settings.checkMethod) {
                 CheckMethod.HEARTBEAT -> when {
                     inGracePeriod && !needImmediateMissingCookieCheck -> CloneStatus.WAITING
-                    rooted && RootHelper.isProcessRunning(pkg) ->
+                    rooted && (runningPackages?.contains(pkg) ?: RootHelper.isProcessRunning(pkg)) ->
                         classifyStalledClone(account, launchedPastTimeout, fallbackWhenHealthy = stalledFallback)
                     inGracePeriod -> CloneStatus.WAITING
                     else -> CloneStatus.DISCONNECTED
@@ -1211,17 +1327,13 @@ class WatchdogForegroundService : Service() {
             WatchdogRuntimeHub.addLog(pkg, "คุกกี้เสีย/ติดยืนยันตัวตน (ไม่มี Vault ID ผูกอยู่)", isError = true)
         }
 
-        // Pull next unclaimed READY entry (sync from Firebase first when configured)
+        // Pull next unclaimed READY entry (in-memory only from Firebase when synced; local cloudVaultEntries when standalone)
         val availableEntries = if (settings.isSyncConfigured) {
             FirebaseVaultClient.fetchAllAccounts(settings.firebaseDbUrl, settings.syncPasscode)
                 .getOrNull()
-                ?.also {
-                    repository.replaceVaultEntries(it)
-                    WatchdogRuntimeHub.setVaultEntries(it)
-                }
-                ?: repository.vaultEntriesFlow.first()
+                .orEmpty()
         } else {
-            repository.vaultEntriesFlow.first()
+            repository.cloudVaultEntriesFlow.first()
         }
 
         val myDeviceName = settings.deviceName.ifBlank { "Cloud-01" }
@@ -1229,8 +1341,15 @@ class WatchdogForegroundService : Service() {
             it.category == VaultCategory.READY && it.assignedDevice.isBlank()
         } ?: availableEntries.firstOrNull { it.category == VaultCategory.READY }
         if (nextReady == null) {
-            repository.updateActiveVaultBinding(pkg, "", "")
-            WatchdogRuntimeHub.addLog(pkg, "ไม่มีคุกกี้ในช่องพร้อมใช้งานสำหรับสลับอัตโนมัติ", isError = true)
+            RootHelper.forceStopAndClearCookie(applicationContext, pkg)
+            if (WatchdogRuntimeHub.virtualDisplayIds.value.containsKey(pkg)) {
+                VirtualDisplayManager.destroyDisplay(pkg)
+                WatchdogRuntimeHub.removeVirtualDisplayId(pkg)
+            }
+            WatchdogRuntimeHub.removeScreenThumbnail(pkg)
+            repository.clearAccountSessionAfterLogout(pkg)
+            WatchdogRuntimeHub.clearRuntimeAfterLogout(pkg)
+            WatchdogRuntimeHub.addLog(pkg, "ไม่มีคุกกี้ในช่องพร้อมใช้งาน — ล้างคุกกี้เดิมและปิดจอแล้ว", isError = true)
             return
         }
 
@@ -1297,8 +1416,17 @@ class WatchdogForegroundService : Service() {
             hideCoreGuiAndReassert3d = settings.optHideCoreGuiAndReassert3d
         )
 
-        val updatedAcc = account.copy(activeVaultEntryId = nextReady.id, savedCookie = nextReady.cookie)
-        repository.updateActiveVaultBinding(pkg, nextReady.id, nextReady.cookie)
+        val isNewCookie = nextReady.id != account.activeVaultEntryId
+        val updatedAcc = account.copy(
+            activeVaultEntryId = nextReady.id,
+            savedCookie = "",
+            robloxUsername = if (isNewCookie) "" else account.robloxUsername,
+            robloxUserId = if (isNewCookie) "" else account.robloxUserId
+        )
+        if (isNewCookie) {
+            repository.clearAccountSessionAfterLogout(pkg)
+        }
+        repository.updateActiveVaultBinding(pkg, nextReady.id, "")
         syncVaultEntryCategory(
             entryId = nextReady.id,
             newCategory = VaultCategory.FARMING,
@@ -1306,7 +1434,6 @@ class WatchdogForegroundService : Service() {
             assignedPackage = pkg,
             placeId = updatedAcc.placeId
         )
-        val isNewCookie = nextReady.cookie.trim() != account.savedCookie.trim()
         val swapNote = if (isNewCookie) "คุกกี้ใหม่ รี 1 ครั้งแล้วเข้าเกมใหม่" else "คุกกี้เดิม ไม่รีจอซ้ำ"
         WatchdogRuntimeHub.addLog(pkg, "สลับคุกกี้ ${nextReady.displayName()} สำเร็จ ($swapNote)")
         launchCloneSafe(
@@ -1352,12 +1479,12 @@ class WatchdogForegroundService : Service() {
                             FirebaseVaultClient.cleanupStaleNodes(settings.firebaseDbUrl, settings.syncPasscode)
                         }
                     }
-                    delay(10_000L)
+                    delay(30_000L)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (e: Exception) {
-                    WatchdogRuntimeHub.addLog("SYNC", "ลูปซิงก์พบข้อผิดพลาดชั่วคราว (จะลองใหม่ใน 10 วิ): ${e.message}", isError = true)
-                    delay(10_000L)
+                    WatchdogRuntimeHub.addLog("SYNC", "ลูปซิงก์พบข้อผิดพลาดชั่วคราว (จะลองใหม่ใน 30 วิ): ${e.message}", isError = true)
+                    delay(30_000L)
                 }
             }
         }
@@ -1461,7 +1588,7 @@ class WatchdogForegroundService : Service() {
             WatchdogRuntimeHub.setRooted(it)
         }
 
-        // 1. Lightweight 10s check ONLY for remote commands (START_ALL / STOP_ALL / DEPLOY / LOGOUT)
+        // 1. Lightweight 30s check ONLY for remote commands (START_ALL / STOP_ALL / DEPLOY / LOGOUT)
         val commands = FirebaseVaultClient.fetchCommandsForDevice(
             baseUrl = settings.firebaseDbUrl,
             passcode = settings.syncPasscode,
@@ -1474,12 +1601,15 @@ class WatchdogForegroundService : Service() {
 
         var sawDeployCommand = false
         for (cmd in commands) {
+            var shouldDelete = true
             when (cmd.action) {
                 RemoteCommand.ACTION_DEPLOY_ENTRY -> {
                     sawDeployCommand = true
                     executeDeployCommand(cmd, settings, deviceName, rooted, deviceId)
                 }
-                RemoteCommand.ACTION_REMOTE_LOGOUT -> executeRemoteLogoutCommand(cmd, settings)
+                RemoteCommand.ACTION_REMOTE_LOGOUT -> {
+                    shouldDelete = executeRemoteLogoutCommand(cmd, settings, deviceId, deviceName)
+                }
                 RemoteCommand.ACTION_REMOTE_LOGOUT_ALL -> executeRemoteLogoutAllCommand(settings)
                 RemoteCommand.ACTION_START_ALL -> {
                     WatchdogRuntimeHub.addLog("REMOTE", "ได้รับคำสั่ง Start ทุกจอจากเครื่องหลัก")
@@ -1489,7 +1619,9 @@ class WatchdogForegroundService : Service() {
                     executeRemoteStopAllCommand()
                 }
             }
-            FirebaseVaultClient.deleteCommand(settings.firebaseDbUrl, settings.syncPasscode, cmd.id)
+            if (shouldDelete) {
+                FirebaseVaultClient.deleteCommand(settings.firebaseDbUrl, settings.syncPasscode, cmd.id)
+            }
         }
 
         // 2. Compute whether any pending delivery/key reply needs to be polled
@@ -1663,11 +1795,7 @@ class WatchdogForegroundService : Service() {
         val entry = deliveredEntry ?: run {
             val remoteEntries = FirebaseVaultClient.fetchAllAccounts(settings.firebaseDbUrl, settings.syncPasscode)
                 .getOrNull()
-                ?.also {
-                    repository.replaceVaultEntries(it)
-                    WatchdogRuntimeHub.setVaultEntries(it)
-                }
-                ?: repository.vaultEntriesFlow.first()
+                .orEmpty()
             remoteEntries.firstOrNull { it.id == cmd.entryId }
         }
         if (entry == null) {
@@ -1722,13 +1850,19 @@ class WatchdogForegroundService : Service() {
 
         val effectivePlaceId = cmd.placeId.ifBlank { targetAcc.placeId }.ifBlank { settings.defaultPlaceId }
         val effectiveVip = cmd.vipLink.ifBlank { targetAcc.vipLink }.ifBlank { settings.defaultVipLink }
+        val isNewCookie = entry.id != targetAcc.activeVaultEntryId
         val updatedAcc = targetAcc.copy(
             activeVaultEntryId = entry.id,
-            savedCookie = entry.cookie,
+            savedCookie = "",
+            robloxUsername = if (isNewCookie) "" else targetAcc.robloxUsername,
+            robloxUserId = if (isNewCookie) "" else targetAcc.robloxUserId,
             placeId = effectivePlaceId,
             vipLink = effectiveVip
         )
-        repository.updateActiveVaultBinding(targetAcc.packageName, entry.id, entry.cookie)
+        if (isNewCookie) {
+            repository.clearAccountSessionAfterLogout(targetAcc.packageName)
+        }
+        repository.updateActiveVaultBinding(targetAcc.packageName, entry.id, "")
         syncVaultEntryCategory(
             entryId = entry.id,
             newCategory = VaultCategory.FARMING,
@@ -1739,12 +1873,13 @@ class WatchdogForegroundService : Service() {
         )
 
         val idx = enabled.indexOfFirst { it.packageName == targetAcc.packageName }.coerceAtLeast(0)
-        val bounds = RootHelper.computeGridBounds(
-            applicationContext,
-            enabled.size,
-            forceLandscape = true
-        ).getOrNull(idx)
-        val isNewCookie = entry.cookie.trim() != targetAcc.savedCookie.trim()
+        val bounds = if (!settings.useVirtualDisplays) {
+            RootHelper.computeGridBounds(
+                applicationContext,
+                enabled.size,
+                forceLandscape = true
+            ).getOrNull(idx)
+        } else null
         val deployNote = if (isNewCookie) "คุกกี้ใหม่ รี 1 ครั้งแล้วเข้าเกมใหม่" else "คุกกี้เดิม ไม่รีจอ"
         WatchdogRuntimeHub.addLog("REMOTE", "Deploy ${entry.displayName()} -> ${targetAcc.displayLabel} ($deployNote)")
         launchCloneSafe(
@@ -1818,13 +1953,19 @@ class WatchdogForegroundService : Service() {
 
         val effectivePlaceId = entry.placeId.ifBlank { targetAcc.placeId }.ifBlank { settings.defaultPlaceId }
         val effectiveVip = targetAcc.vipLink.ifBlank { settings.defaultVipLink }
+        val isNewCookie = entry.id != targetAcc.activeVaultEntryId
         val updatedAcc = targetAcc.copy(
             activeVaultEntryId = entry.id,
-            savedCookie = entry.cookie,
+            savedCookie = "",
+            robloxUsername = if (isNewCookie) "" else targetAcc.robloxUsername,
+            robloxUserId = if (isNewCookie) "" else targetAcc.robloxUserId,
             placeId = effectivePlaceId,
             vipLink = effectiveVip
         )
-        repository.updateActiveVaultBinding(targetAcc.packageName, entry.id, entry.cookie)
+        if (isNewCookie) {
+            repository.clearAccountSessionAfterLogout(targetAcc.packageName)
+        }
+        repository.updateActiveVaultBinding(targetAcc.packageName, entry.id, "")
         syncVaultEntryCategory(
             entryId = entry.id,
             newCategory = VaultCategory.FARMING,
@@ -1835,12 +1976,13 @@ class WatchdogForegroundService : Service() {
         )
 
         val idx = enabled.indexOfFirst { it.packageName == targetAcc.packageName }.coerceAtLeast(0)
-        val bounds = RootHelper.computeGridBounds(
-            applicationContext,
-            enabled.size,
-            forceLandscape = true
-        ).getOrNull(idx)
-        val isNewCookie = entry.cookie.trim() != targetAcc.savedCookie.trim()
+        val bounds = if (!settings.useVirtualDisplays) {
+            RootHelper.computeGridBounds(
+                applicationContext,
+                enabled.size,
+                forceLandscape = true
+            ).getOrNull(idx)
+        } else null
         val deliveryNote = if (isNewCookie) "คุกกี้ใหม่ รี 1 ครั้งแล้วเข้าเกมใหม่" else "คุกกี้เดิม ไม่รีจอ"
         WatchdogRuntimeHub.addLog("DELIVERY", "รับคุกกี้ ${entry.displayName()} -> ${targetAcc.displayLabel} (ลบคิวชั่วคราวแล้ว • $deliveryNote)")
         launchCloneSafe(
@@ -1872,13 +2014,23 @@ class WatchdogForegroundService : Service() {
         pushOverlayRowsSnapshot()
     }
 
-    private suspend fun executeRemoteLogoutCommand(cmd: RemoteCommand, settings: WatchdogSettings) {
+    private suspend fun executeRemoteLogoutCommand(
+        cmd: RemoteCommand,
+        settings: WatchdogSettings,
+        deviceId: String,
+        deviceName: String
+    ): Boolean {
         val accounts = repository.accountsFlow.first()
         val targetAcc = when {
             cmd.targetPackage.isNotBlank() -> accounts.firstOrNull { it.packageName == cmd.targetPackage }
             cmd.entryId.isNotBlank() -> accounts.firstOrNull { it.activeVaultEntryId == cmd.entryId }
             else -> null
-        } ?: return
+        }
+        if (targetAcc == null) {
+            // Preserve broadcast logout commands for whichever Worker actually owns the slot
+            return cmd.targetDeviceId == deviceId ||
+                cmd.targetDeviceId.equals(deviceName, ignoreCase = true)
+        }
 
         val entryIdToRelease = cmd.entryId.ifBlank { targetAcc.activeVaultEntryId }
         RootHelper.forceStopAndClearCookie(applicationContext, targetAcc.packageName)
@@ -1889,7 +2041,12 @@ class WatchdogForegroundService : Service() {
         lastInvalidTargetCategory.remove(targetAcc.packageName)
         forcedDisconnectPackages.remove(targetAcc.packageName)
         processFirstSeenMs.remove(targetAcc.packageName)
-        repository.updateActiveVaultBinding(targetAcc.packageName, "", "")
+        if (WatchdogRuntimeHub.virtualDisplayIds.value.containsKey(targetAcc.packageName)) {
+            VirtualDisplayManager.destroyDisplay(targetAcc.packageName)
+            WatchdogRuntimeHub.removeVirtualDisplayId(targetAcc.packageName)
+        }
+        WatchdogRuntimeHub.removeScreenThumbnail(targetAcc.packageName)
+        repository.clearAccountSessionAfterLogout(targetAcc.packageName)
         WatchdogRuntimeHub.clearRuntimeAfterLogout(targetAcc.packageName)
         if (entryIdToRelease.isNotBlank()) {
             syncVaultEntryCategory(
@@ -1904,6 +2061,7 @@ class WatchdogForegroundService : Service() {
         WatchdogRuntimeHub.addLog("REMOTE", "สั่งล็อกเอาต์ ${targetAcc.displayLabel} และคืนจอว่างแล้ว")
         pushWorkerSnapshotIfNeeded(settings)
         pushOverlayRowsSnapshot()
+        return true
     }
 
     private suspend fun executeRemoteLogoutAllCommand(settings: WatchdogSettings) {
@@ -1916,6 +2074,11 @@ class WatchdogForegroundService : Service() {
             val pkg = acc.packageName
             val entryIdToRelease = acc.activeVaultEntryId
             RootHelper.forceStopAndClearCookie(applicationContext, pkg)
+            if (WatchdogRuntimeHub.virtualDisplayIds.value.containsKey(pkg)) {
+                VirtualDisplayManager.destroyDisplay(pkg)
+                WatchdogRuntimeHub.removeVirtualDisplayId(pkg)
+            }
+            WatchdogRuntimeHub.removeScreenThumbnail(pkg)
             CookieValidator.invalidate(pkg)
             lastCookieLogKey.remove(pkg)
             lastCookieCheckMs.remove(pkg)
@@ -1923,7 +2086,7 @@ class WatchdogForegroundService : Service() {
             lastInvalidTargetCategory.remove(pkg)
             forcedDisconnectPackages.remove(pkg)
             processFirstSeenMs.remove(pkg)
-            repository.updateActiveVaultBinding(pkg, "", "")
+            repository.clearAccountSessionAfterLogout(pkg)
             WatchdogRuntimeHub.clearRuntimeAfterLogout(pkg)
             if (entryIdToRelease.isNotBlank()) {
                 syncVaultEntryCategory(
@@ -1954,6 +2117,41 @@ class WatchdogForegroundService : Service() {
         if (newCategory == VaultCategory.FARMING && lastSyncedFarmingIds.contains(entryId)) return
         val now = System.currentTimeMillis()
         var updatedEntry: VaultAccountEntry? = null
+        if (!settings.isSyncConfigured && settings.deviceMode == DeviceMode.WORKER) {
+            repository.updateCloudVaultEntries { list ->
+                list.map { item ->
+                    if (item.id == entryId) {
+                        item.copy(
+                            category = newCategory,
+                            assignedDevice = if (clearAssignedDevice) "" else assignedDevice,
+                            assignedPackage = assignedPackage,
+                            placeId = placeId.ifBlank { item.placeId },
+                            updatedAtMs = now
+                        )
+                    } else item
+                }
+            }
+            return
+        }
+        if (settings.deviceMode == DeviceMode.WORKER && settings.isSyncConfigured) {
+            // Never cache Master vault entries locally on Worker devices; push status change remotely only for rare error moves.
+            if (newCategory == VaultCategory.INVALID || newCategory == VaultCategory.NEED_VERIFY) {
+                val remoteTarget = FirebaseVaultClient.fetchAllAccounts(settings.firebaseDbUrl, settings.syncPasscode)
+                    .getOrNull()
+                    ?.firstOrNull { it.id == entryId }
+                if (remoteTarget != null) {
+                    val next = remoteTarget.copy(
+                        category = newCategory,
+                        assignedDevice = if (clearAssignedDevice) "" else assignedDevice,
+                        assignedPackage = assignedPackage,
+                        placeId = placeId.ifBlank { remoteTarget.placeId },
+                        updatedAtMs = now
+                    )
+                    FirebaseVaultClient.upsertAccount(settings.firebaseDbUrl, settings.syncPasscode, next)
+                }
+            }
+            return
+        }
         repository.updateVaultEntries { list ->
             list.map { item ->
                 if (item.id == entryId) {
@@ -2011,13 +2209,15 @@ class WatchdogForegroundService : Service() {
                 }
 
                 val enabledPkgs = enabled.map { it.packageName }
-                if (rooted && settings.autoTileWindows && !settings.useVirtualDisplays) {
+                if (rooted && (settings.autoTileWindows || settings.useVirtualDisplays)) {
                     RootHelper.disableFreeformWindowSupport()
                     RootHelper.clearStuckFreeformTasks(enabledPkgs, removeStacks = true)
-                    if (RootHelper.lockLandscapeOnce()) {
-                        landscapeLockedByWatchdog = true
+                    if (!settings.useVirtualDisplays) {
+                        if (RootHelper.lockLandscapeOnce()) {
+                            landscapeLockedByWatchdog = true
+                        }
+                        delay(700L)
                     }
-                    delay(700L)
                 }
 
                 // Compute FULL landscape grid up front (RoyXer XML method, only when Virtual: OFF)
@@ -2130,6 +2330,9 @@ class WatchdogForegroundService : Service() {
         lastLaunchAttemptMs[pkg] = nowMs
         try {
             var targetVirtualDisplayId: Int? = null
+            if (settings.useVirtualDisplays && rooted && WatchdogRuntimeHub.virtualDisplayIds.value.isEmpty()) {
+                syncExistingVirtualDisplays(settings, rooted)
+            }
             val previousVirtualDisplayId = WatchdogRuntimeHub.virtualDisplayIds.value[pkg]
             if (settings.useVirtualDisplays) {
                 if (!rooted) {
@@ -2140,17 +2343,25 @@ class WatchdogForegroundService : Service() {
                     return false
                 }
                 val vdRes = settings.virtualDisplayResolution
+                val enabledCountForVd = if (vdRes == VirtualDisplayResolution.MATCH_TILE) {
+                    repository.accountsFlow.first().count { it.enabled }.coerceAtLeast(1)
+                } else 1
+                val (vdW, vdH, vdDpi) = RootHelper.resolveVirtualDisplaySize(
+                    applicationContext,
+                    vdRes,
+                    enabledCountForVd
+                )
                 val vdResult = VirtualDisplayManager.createOrGetDisplay(
                     context = applicationContext,
                     packageName = pkg,
-                    width = vdRes.width,
-                    height = vdRes.height,
-                    dpi = vdRes.dpi
+                    width = vdW,
+                    height = vdH,
+                    dpi = vdDpi
                 )
                 vdResult.onSuccess { dId ->
                     targetVirtualDisplayId = dId
                     WatchdogRuntimeHub.setVirtualDisplayId(pkg, dId)
-                    WatchdogRuntimeHub.setVirtualDisplayStatus("Virtual Display พร้อมใช้งาน (D$dId • ${vdRes.label})")
+                    WatchdogRuntimeHub.setVirtualDisplayStatus("Virtual Display พร้อมใช้งาน (D$dId • ${vdW}×${vdH})")
                 }.onFailure { err ->
                     val reason = err.message ?: "สร้าง Virtual Display ไม่ผ่าน"
                     WatchdogRuntimeHub.removeVirtualDisplayId(pkg)
@@ -2168,22 +2379,46 @@ class WatchdogForegroundService : Service() {
 
             if (targetVirtualDisplayId != null) {
                 val vdRes = settings.virtualDisplayResolution
+                val enabledCountForVd = if (vdRes == VirtualDisplayResolution.MATCH_TILE) {
+                    repository.accountsFlow.first().count { it.enabled }.coerceAtLeast(1)
+                } else 1
+                val (vdW, vdH, _) = RootHelper.resolveVirtualDisplaySize(
+                    applicationContext,
+                    vdRes,
+                    enabledCountForVd
+                )
+                val restoredOverlay = RootHelper.restoreOverlayAfterVirtual(applicationContext, listOf(pkg)) > 0
                 val needsMoveFromMain = previousVirtualDisplayId != targetVirtualDisplayId
-                if (isAutoRejoin || forceStopBeforeLaunch || needsMoveFromMain) {
-                    RootHelper.forceStopPackage(pkg)
-                    delay(350L)
+                if (isAutoRejoin || forceStopBeforeLaunch || needsMoveFromMain || restoredOverlay) {
+                    RootHelper.forceStopAndWait(pkg, maxWaitMs = 2000L)
                 }
-                // Expand any leftover App Cloner floating-window XML bounds to fill the selected Virtual Display size
+                if (restoredOverlay) {
+                    WatchdogRuntimeHub.addLog(
+                        pkg,
+                        "คืนสิทธิ์แสดงทับแอปอื่น (SYSTEM_ALERT_WINDOW) เพื่อไม่ให้เด้งหน้าขอสิทธิ์"
+                    )
+                }
+                // Expand any leftover App Cloner floating-window XML bounds and turn off existing floating flags
                 RootHelper.applyAppClonerFloatingBounds(
                     context = applicationContext,
                     packageName = pkg,
-                    bounds = Rect(0, 0, vdRes.width, vdRes.height),
-                    stopFirst = true
+                    bounds = Rect(0, 0, vdW, vdH),
+                    stopFirst = false,
+                    allowNegativeCache = true,
+                    disableFloatingIfPossible = true
                 ).onSuccess { xmlPath ->
                     WatchdogRuntimeHub.addLog(
                         pkg,
-                        "ขยายเต็มจอ D$targetVirtualDisplayId [0,0,${vdRes.width},${vdRes.height}] -> ${xmlPath.substringAfterLast('/')}"
+                        "ปิด Floating/ขยายเต็มจอ D$targetVirtualDisplayId [0,0,$vdW,$vdH] -> ${xmlPath.substringAfterLast('/')}"
                     )
+                }.onFailure { err ->
+                    if (!isAutoRejoin) {
+                        WatchdogRuntimeHub.addLog(
+                            pkg,
+                            "ปรับไฟล์ Floating App Cloner ไม่ได้: ${err.message}",
+                            isError = false
+                        )
+                    }
                 }
                 if (settings.autoLowGraphics || settings.autoMuteAudio) {
                     RootHelper.applyRobloxLowGraphicsAndMute(
@@ -2202,6 +2437,23 @@ class WatchdogForegroundService : Service() {
                 )
                 vdLaunch.onSuccess { msg ->
                     WatchdogRuntimeHub.addLog(pkg, msg, isError = false)
+                    val dispIdForFs = targetVirtualDisplayId
+                    serviceScope.launch {
+                        delay(1_200L)
+                        RootHelper.ensureTaskFullscreenOnDisplay(pkg, vdW, vdH, dispIdForFs)
+                        if (!WatchdogRuntimeHub.isPreviewPaused.value) {
+                            VirtualDisplayManager.fetchFrame(pkg, quality = 55)?.let { bmp ->
+                                WatchdogRuntimeHub.updateScreenThumbnails(mapOf(pkg to bmp))
+                            }
+                        }
+                        delay(2_500L)
+                        RootHelper.ensureTaskFullscreenOnDisplay(pkg, vdW, vdH, dispIdForFs)
+                        if (!WatchdogRuntimeHub.isPreviewPaused.value) {
+                            VirtualDisplayManager.fetchFrame(pkg, quality = 55)?.let { bmp ->
+                                WatchdogRuntimeHub.updateScreenThumbnails(mapOf(pkg to bmp))
+                            }
+                        }
+                    }
                 }.onFailure { err ->
                     WatchdogRuntimeHub.addLog(
                         pkg,
@@ -2218,7 +2470,8 @@ class WatchdogForegroundService : Service() {
                     context = applicationContext,
                     packageName = pkg,
                     bounds = freeformBounds,
-                    stopFirst = true
+                    stopFirst = true,
+                    allowNegativeCache = true
                 ).onSuccess { xmlPath ->
                     WatchdogRuntimeHub.addLog(
                         pkg,
@@ -2234,8 +2487,7 @@ class WatchdogForegroundService : Service() {
             } else false
 
             if (!appliedFloatingXml && rooted && (settings.autoTileWindows || isAutoRejoin || forceStopBeforeLaunch)) {
-                RootHelper.forceStopPackage(pkg)
-                delay(350L)
+                RootHelper.forceStopAndWait(pkg, maxWaitMs = 2000L)
             }
 
             if (rooted && (settings.autoLowGraphics || settings.autoMuteAudio)) {
@@ -2327,7 +2579,8 @@ class WatchdogForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        stopWatchdogLoop()
+        // Keep live virtual displays intact on system-initiated service restart (START_STICKY)
+        stopWatchdogLoop(destroyVirtualDisplays = false, forceStopClones = false)
         serviceScope.cancel()
         super.onDestroy()
     }

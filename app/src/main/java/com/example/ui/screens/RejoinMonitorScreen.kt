@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.graphics.Bitmap
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -27,17 +28,20 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.ManageAccounts
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Monitor
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
@@ -83,6 +87,7 @@ import com.example.data.WatchdogSettings
 import com.example.ui.components.CaramelPillButton
 import com.example.ui.components.MeltingChocolateDripHeader
 import com.example.ui.components.SundaeCard
+import com.example.ui.components.ApkInstallerDialog
 import com.example.ui.components.VirtualScreenViewerDialog
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberWarning
@@ -115,8 +120,10 @@ fun RejoinMonitorScreen(
     thumbnailTimestamps: Map<String, Long>,
     virtualDisplayIds: Map<String, Int>,
     virtualDisplayStatus: String = "",
+    isPreviewPaused: Boolean = false,
     settings: WatchdogSettings,
     isWatchdogRunning: Boolean,
+    isOpenOnlyRunning: Boolean = false,
     isServerRunning: Boolean,
     isRooted: Boolean?,
     isLaunchingAll: Boolean,
@@ -126,13 +133,20 @@ fun RejoinMonitorScreen(
     logs: List<RejoinEventLog>,
     nowMs: Long,
     onToggleWatchdog: () -> Unit,
+    onToggleOpenAllNoRejoin: () -> Unit = {},
     onToggleVirtualDisplays: (Boolean) -> Unit = {},
+    onTogglePreviewPaused: () -> Unit = {},
+    onCycleVirtualResolution: () -> Unit = {},
     onRejoinSingle: (String) -> Unit,
     onStopSingle: (String) -> Unit,
     onTileWindows: () -> Unit = {},
     onRefreshRoot: () -> Unit,
     onCaptureThumbnails: () -> Unit = {},
     onAutoScanAddClones: () -> Unit = {},
+    isInstallingApk: Boolean = false,
+    apkInstallProgress: String? = null,
+    onInstallApkUris: (List<Uri>, Boolean, Boolean) -> Unit = { _, _, _ -> },
+    onInstallApkUrl: (String, Boolean, Boolean) -> Unit = { _, _, _ -> },
     onFetchVirtualFrame: suspend (String) -> Bitmap? = { null },
     onSendVirtualTap: (String, Float, Float) -> Unit = { _, _, _ -> },
     onSendVirtualSwipe: (String, Float, Float, Float, Float) -> Unit = { _, _, _, _, _ -> },
@@ -158,6 +172,7 @@ fun RejoinMonitorScreen(
     }
     var logsExpanded by remember { mutableStateOf(false) }
     var viewingPackage by remember { mutableStateOf<String?>(null) }
+    var showApkInstaller by remember { mutableStateOf(false) }
     var showSamplePreview by remember { mutableStateOf(true) }
     val isSamplePreviewActive = enabledAccounts.isEmpty() && showSamplePreview
     val demoRuntimeStates = remember(isSamplePreviewActive, nowMs / 1000L) {
@@ -189,7 +204,7 @@ fun RejoinMonitorScreen(
         ) {
             item(key = "header") {
                 MeltingChocolateDripHeader(
-                    title = "Sessions",
+                    title = "Ice Cream",
                     subtitle = if (isSamplePreviewActive) {
                         "โหมดตัวอย่าง • 4 จอ (ไม่ใช่จอจริง)"
                     } else {
@@ -363,12 +378,41 @@ fun RejoinMonitorScreen(
                         modifier = Modifier.testTag("toggle_watchdog_button")
                     )
                     ToolbarPillButton(
+                        text = if (isOpenOnlyRunning) "ปิดทุกจอ" else "เปิดจอ (ไม่รีจอย)",
+                        icon = if (isOpenOnlyRunning) Icons.Rounded.Stop else Icons.Rounded.Visibility,
+                        containerColor = if (isOpenOnlyRunning) CrimsonError else SurfaceSlateHigh,
+                        contentColor = if (isOpenOnlyRunning) Color.White else EmeraldPrimary,
+                        borderColor = if (isOpenOnlyRunning) Color.Transparent else EmeraldPrimary.copy(alpha = 0.5f),
+                        onClick = onToggleOpenAllNoRejoin,
+                        modifier = Modifier.testTag("toggle_open_only_button")
+                    )
+                    ToolbarPillButton(
                         text = if (settings.useVirtualDisplays) "Virtual: ON" else "Virtual: OFF",
                         icon = Icons.Rounded.Monitor,
                         containerColor = if (settings.useVirtualDisplays) EmeraldContainer else SurfaceSlateHigh,
                         contentColor = if (settings.useVirtualDisplays) EmeraldPrimary else TextSecondary,
                         borderColor = if (settings.useVirtualDisplays) EmeraldPrimary.copy(alpha = 0.5f) else WaffleBorder.copy(alpha = 0.35f),
                         onClick = { onToggleVirtualDisplays(!settings.useVirtualDisplays) }
+                    )
+                    if (settings.useVirtualDisplays) {
+                        ToolbarPillButton(
+                            text = settings.virtualDisplayResolution.label,
+                            icon = Icons.Rounded.AspectRatio,
+                            containerColor = SurfaceSlateHigh,
+                            contentColor = CaramelLight,
+                            borderColor = CaramelLight.copy(alpha = 0.45f),
+                            onClick = onCycleVirtualResolution,
+                            modifier = Modifier.testTag("cycle_vd_resolution_button")
+                        )
+                    }
+                    ToolbarPillButton(
+                        text = if (isPreviewPaused) "เปิดภาพ" else "พักภาพ",
+                        icon = if (isPreviewPaused) Icons.Rounded.Visibility else Icons.Rounded.Pause,
+                        containerColor = if (isPreviewPaused) AmberContainer else SurfaceSlateHigh,
+                        contentColor = if (isPreviewPaused) AmberWarning else TextPrimary,
+                        borderColor = if (isPreviewPaused) AmberWarning.copy(alpha = 0.55f) else WaffleBorder.copy(alpha = 0.35f),
+                        onClick = onTogglePreviewPaused,
+                        modifier = Modifier.testTag("toggle_preview_paused_button")
                     )
                     ToolbarPillButton(
                         text = "ตั้งค่ารวม",
@@ -397,6 +441,15 @@ fun RejoinMonitorScreen(
                         borderColor = EmeraldPrimary.copy(alpha = 0.45f),
                         onClick = onAutoScanAddClones,
                         modifier = Modifier.testTag("go_to_accounts_button")
+                    )
+                    ToolbarPillButton(
+                        text = if (isInstallingApk) "กำลังติดตั้ง..." else "ติดตั้งตัวโคลน",
+                        icon = Icons.Outlined.CloudDownload,
+                        containerColor = SurfaceSlateHigh,
+                        contentColor = EmeraldPrimary,
+                        borderColor = EmeraldPrimary.copy(alpha = 0.45f),
+                        onClick = { showApkInstaller = true },
+                        modifier = Modifier.testTag("open_apk_installer_button")
                     )
                 }
             }
@@ -633,6 +686,7 @@ fun RejoinMonitorScreen(
                                 isManuallyStopped = if (isDemo) false else manuallyStoppedPackages.contains(account.packageName),
                                 thumbnail = if (isDemo) demoThumbnails[account.packageName] else screenThumbnails[account.packageName],
                                 thumbnailCapturedMs = if (isDemo) nowMs - 2_000L else (thumbnailTimestamps[account.packageName] ?: 0L),
+                                isPreviewPaused = isPreviewPaused,
                                 nowMs = nowMs,
                                 onOpenViewer = { viewingPackage = account.packageName },
                                 onStop = { if (!isDemo) onStopSingle(account.packageName) },
@@ -770,6 +824,7 @@ fun RejoinMonitorScreen(
             displayTitle = title,
             // Pass null for demo slots so VirtualDisplayManager.activeViewerPackage and TCP polling stay untouched.
             virtualDisplayId = if (isDemo) null else virtualDisplayIds[pkg],
+            allVirtualDisplayPackages = if (isDemo) emptyList() else virtualDisplayIds.filterValues { it > 0 }.keys.toList(),
             fallbackThumbnail = if (isDemo) demoThumbnails[pkg] else screenThumbnails[pkg],
             metrics = if (isDemo) DemoPreviewClones.metrics[pkg] else cloneMetrics[pkg],
             onFetchFrame = if (isDemo) ({ null }) else onFetchVirtualFrame,
@@ -781,6 +836,16 @@ fun RejoinMonitorScreen(
             onStop = { if (!isDemo) onStopSingle(pkg) },
             onRejoin = { if (!isDemo) onRejoinSingle(pkg) },
             onDismiss = { viewingPackage = null }
+        )
+    }
+
+    if (showApkInstaller) {
+        ApkInstallerDialog(
+            isInstalling = isInstallingApk,
+            progressText = apkInstallProgress,
+            onInstallFromUris = onInstallApkUris,
+            onInstallFromUrl = onInstallApkUrl,
+            onDismiss = { showApkInstaller = false }
         )
     }
 }
@@ -898,6 +963,7 @@ private fun SessionGridCard(
     isManuallyStopped: Boolean,
     thumbnail: Bitmap?,
     thumbnailCapturedMs: Long,
+    isPreviewPaused: Boolean = false,
     nowMs: Long,
     onOpenViewer: () -> Unit,
     onStop: () -> Unit,
@@ -1054,11 +1120,11 @@ private fun SessionGridCard(
                 )
             }
 
-            // 3) 16:10 Screen preview area (tap to open interactive Virtual Display viewer!)
+            // 3) 16:9 Screen preview area (tap to open interactive Virtual Display viewer!)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .aspectRatio(16f / 10f)
+                    .aspectRatio(16f / 9f)
                     .clip(RoundedCornerShape(10.dp))
                     .background(Color(0xFF0A0604))
                     .clickable(onClick = onOpenViewer),
@@ -1068,10 +1134,33 @@ private fun SessionGridCard(
                     Image(
                         bitmap = thumbnail.asImageBitmap(),
                         contentDescription = titleName,
-                        contentScale = ContentScale.Crop,
+                        contentScale = ContentScale.FillBounds,
                         modifier = Modifier.fillMaxSize()
                     )
-                    if (thumbnailCapturedMs > 0L) {
+                    if (isPreviewPaused) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.5f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = AmberContainer.copy(alpha = 0.92f),
+                                border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.65f))
+                            ) {
+                                Text(
+                                    text = "พักภาพ",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 10.sp
+                                    ),
+                                    color = AmberWarning,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                    } else if (thumbnailCapturedMs > 0L) {
                         val ageSec = ((nowMs - thumbnailCapturedMs).coerceAtLeast(0L) / 1000L)
                         Box(
                             modifier = Modifier
@@ -1098,9 +1187,9 @@ private fun SessionGridCard(
                         modifier = Modifier.padding(6.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Monitor,
+                            imageVector = if (isPreviewPaused) Icons.Rounded.Pause else Icons.Rounded.Monitor,
                             contentDescription = null,
-                            tint = accentColor.copy(alpha = 0.55f),
+                            tint = (if (isPreviewPaused) AmberWarning else accentColor).copy(alpha = 0.65f),
                             modifier = Modifier.size(22.dp)
                         )
                         Text(
@@ -1114,9 +1203,13 @@ private fun SessionGridCard(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = if (isActive) "รอจับภาพจอลอย..." else "ไม่ได้เปิดจอ",
+                            text = when {
+                                isPreviewPaused -> "พักภาพอยู่ (ลดภาระ)"
+                                isActive -> "รอจับภาพจอลอย..."
+                                else -> "ไม่ได้เปิดจอ"
+                            },
                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
-                            color = TextMuted,
+                            color = if (isPreviewPaused) AmberWarning else TextMuted,
                             maxLines = 1
                         )
                     }

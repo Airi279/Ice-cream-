@@ -73,8 +73,10 @@ class AppPreferencesRepository(private val context: Context) {
         val LAST_APPLIED_REMOTE_CONFIG_MS = longPreferencesKey("last_applied_remote_config_ms")
         val CLONE_ACCOUNTS = stringPreferencesKey("clone_accounts_json")
         val VAULT_ENTRIES = stringPreferencesKey("vault_entries_json")
+        val CLOUD_VAULT_ENTRIES = stringPreferencesKey("cloud_vault_entries_json")
         val CLONE_ACCOUNTS_BACKUP = stringPreferencesKey("clone_accounts_json_corrupt_backup")
         val VAULT_ENTRIES_BACKUP = stringPreferencesKey("vault_entries_json_corrupt_backup")
+        val CLOUD_VAULT_ENTRIES_BACKUP = stringPreferencesKey("cloud_vault_entries_json_corrupt_backup")
     }
 
     val settingsFlow: Flow<WatchdogSettings> = context.iceCreamDataStore.data.map { prefs ->
@@ -87,6 +89,10 @@ class AppPreferencesRepository(private val context: Context) {
 
     val vaultEntriesFlow: Flow<List<VaultAccountEntry>> = context.iceCreamDataStore.data.map { prefs ->
         parseVaultEntries(prefs[Keys.VAULT_ENTRIES])
+    }
+
+    val cloudVaultEntriesFlow: Flow<List<VaultAccountEntry>> = context.iceCreamDataStore.data.map { prefs ->
+        parseVaultEntries(prefs[Keys.CLOUD_VAULT_ENTRIES])
     }
 
     private fun buildStableDeviceId(): String {
@@ -142,6 +148,13 @@ class AppPreferencesRepository(private val context: Context) {
                 val parsed = parseVaultEntriesOrNull(rawVault)
                 if (parsed != null && !rawVault.contains("loc:v1:")) {
                     prefs[Keys.VAULT_ENTRIES] = encodeVaultEntries(parsed)
+                }
+            }
+            val rawCloudVault = prefs[Keys.CLOUD_VAULT_ENTRIES]
+            if (!rawCloudVault.isNullOrBlank()) {
+                val parsed = parseVaultEntriesOrNull(rawCloudVault)
+                if (parsed != null && !rawCloudVault.contains("loc:v1:")) {
+                    prefs[Keys.CLOUD_VAULT_ENTRIES] = encodeVaultEntries(parsed)
                 }
             }
         }
@@ -229,6 +242,20 @@ class AppPreferencesRepository(private val context: Context) {
         }
     }
 
+    suspend fun updateCloudVaultEntries(transform: (List<VaultAccountEntry>) -> List<VaultAccountEntry>) {
+        context.iceCreamDataStore.edit { prefs ->
+            val raw = prefs[Keys.CLOUD_VAULT_ENTRIES]
+            val parsed = parseVaultEntriesOrNull(raw)
+            if (parsed == null && !raw.isNullOrBlank()) {
+                prefs[Keys.CLOUD_VAULT_ENTRIES_BACKUP] = raw
+                return@edit
+            }
+            val current = parsed.orEmpty()
+            val updated = transform(current)
+            prefs[Keys.CLOUD_VAULT_ENTRIES] = encodeVaultEntries(updated)
+        }
+    }
+
     suspend fun replaceVaultEntries(entries: List<VaultAccountEntry>) {
         context.iceCreamDataStore.edit { prefs ->
             val raw = prefs[Keys.VAULT_ENTRIES]
@@ -261,6 +288,21 @@ class AppPreferencesRepository(private val context: Context) {
             current.map { acc ->
                 if (acc.packageName == packageName) {
                     acc.copy(activeVaultEntryId = entryId, savedCookie = cookie.trim())
+                } else acc
+            }
+        }
+    }
+
+    suspend fun clearAccountSessionAfterLogout(packageName: String) {
+        updateAccounts { current ->
+            current.map { acc ->
+                if (acc.packageName == packageName) {
+                    acc.copy(
+                        activeVaultEntryId = "",
+                        savedCookie = "",
+                        robloxUsername = "",
+                        robloxUserId = ""
+                    )
                 } else acc
             }
         }
@@ -316,7 +358,7 @@ class AppPreferencesRepository(private val context: Context) {
             ultraLowMode = prefs[Keys.ULTRA_LOW_MODE] ?: false,
             optDisable3dRender = prefs[Keys.OPT_DISABLE_3D_RENDER] ?: false,
             optFpsCapEnabled = prefs[Keys.OPT_FPS_CAP_ENABLED] ?: false,
-            optFpsCapValue = (prefs[Keys.OPT_FPS_CAP_VALUE] ?: 5).coerceIn(1, 240),
+            optFpsCapValue = (prefs[Keys.OPT_FPS_CAP_VALUE] ?: 15).coerceIn(1, 240),
             optPotatoMode = prefs[Keys.OPT_POTATO_MODE] ?: false,
             optPeriodicGc = prefs[Keys.OPT_PERIODIC_GC] ?: false,
             optClearCache = prefs[Keys.OPT_CLEAR_CACHE] ?: false,

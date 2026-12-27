@@ -24,6 +24,9 @@ object WatchdogRuntimeHub {
     private val _isWatchdogRunning = MutableStateFlow(false)
     val isWatchdogRunning: StateFlow<Boolean> = _isWatchdogRunning.asStateFlow()
 
+    private val _isOpenOnlyRunning = MutableStateFlow(false)
+    val isOpenOnlyRunning: StateFlow<Boolean> = _isOpenOnlyRunning.asStateFlow()
+
     private val _isServerRunning = MutableStateFlow(false)
     val isServerRunning: StateFlow<Boolean> = _isServerRunning.asStateFlow()
 
@@ -78,8 +81,18 @@ object WatchdogRuntimeHub {
     private val _virtualDisplayStatus = MutableStateFlow("")
     val virtualDisplayStatus: StateFlow<String> = _virtualDisplayStatus.asStateFlow()
 
+    private val _isAppInForeground = MutableStateFlow(true)
+    val isAppInForeground: StateFlow<Boolean> = _isAppInForeground.asStateFlow()
+
+    private val _isPreviewPaused = MutableStateFlow(false)
+    val isPreviewPaused: StateFlow<Boolean> = _isPreviewPaused.asStateFlow()
+
     fun setWatchdogRunning(running: Boolean) {
         _isWatchdogRunning.value = running
+    }
+
+    fun setOpenOnlyRunning(running: Boolean) {
+        _isOpenOnlyRunning.value = running
     }
 
     fun setServerRunning(running: Boolean) {
@@ -152,8 +165,30 @@ object WatchdogRuntimeHub {
         _virtualDisplayIds.value = emptyMap()
     }
 
+    fun replaceVirtualDisplayIds(ids: Map<String, Int>) {
+        _virtualDisplayIds.value = ids
+    }
+
     fun setVirtualDisplayStatus(status: String) {
         _virtualDisplayStatus.value = status
+    }
+
+    fun setAppInForeground(inForeground: Boolean) {
+        _isAppInForeground.value = inForeground
+    }
+
+    fun setPreviewPaused(paused: Boolean) {
+        _isPreviewPaused.value = paused
+    }
+
+    fun removeScreenThumbnail(packageName: String) {
+        _screenThumbnails.update { it - packageName }
+        _thumbnailTimestamps.update { it - packageName }
+    }
+
+    fun clearScreenThumbnails() {
+        _screenThumbnails.value = emptyMap()
+        _thumbnailTimestamps.value = emptyMap()
     }
 
     fun updateActiveCheck(label: String, timeMs: Long = System.currentTimeMillis()) {

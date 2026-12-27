@@ -3,7 +3,11 @@ package com.example.system
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.Binder
+import android.os.IBinder
+import android.os.Parcel
 import android.view.MotionEvent
+import android.view.Surface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -17,6 +21,7 @@ import java.io.DataOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 
 /**
  * Client wrapper communicating over loopback (127.0.0.1) with [RootVirtualDisplayDaemon].
@@ -26,10 +31,41 @@ object VirtualDisplayManager {
     const val DEFAULT_WIDTH = 640
     const val DEFAULT_HEIGHT = 360
     const val DEFAULT_DPI = 160
+    const val METHOD_REGISTER_BINDER = RootVirtualDisplayDaemon.METHOD_REGISTER_BINDER
+    const val EXTRA_TOKEN = RootVirtualDisplayDaemon.EXTRA_TOKEN
+    const val EXTRA_BINDER = RootVirtualDisplayDaemon.EXTRA_BINDER
+    private const val BINDER_DESCRIPTOR = RootVirtualDisplayDaemon.BINDER_DESCRIPTOR
+    private const val TX_ATTACH_SURFACE = RootVirtualDisplayDaemon.TX_ATTACH_SURFACE
+    private const val TX_DETACH_SURFACE = RootVirtualDisplayDaemon.TX_DETACH_SURFACE
+    private const val TX_GET_SESSION_INFO = RootVirtualDisplayDaemon.TX_GET_SESSION_INFO
     private const val PORT = RootVirtualDisplayDaemon.DEFAULT_PORT
     private const val EXPECTED_PROTO = RootVirtualDisplayDaemon.PROTOCOL_VERSION
 
+    data class DirectSurfaceResult(
+        val attached: Boolean,
+        val width: Int = DEFAULT_WIDTH,
+        val height: Int = DEFAULT_HEIGHT,
+        val cropRect: IntArray? = null
+    )
+
+    data class SessionCropInfo(
+        val exists: Boolean,
+        val width: Int = DEFAULT_WIDTH,
+        val height: Int = DEFAULT_HEIGHT,
+        val cropRect: IntArray? = null
+    )
+
     private val daemonMutex = Mutex()
+    private val imeHideInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val clientDeathToken: IBinder = Binder()
+    private val directSurfacePackages = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val directSurfaceCropRects = java.util.concurrent.ConcurrentHashMap<String, IntArray>()
+
+    @Volatile
+    private var daemonBinder: IBinder? = null
+
+    @Volatile
+    private var daemonDeathRecipient: IBinder.DeathRecipient? = null
 
     @Volatile
     var activeViewerPackage: String? = null
@@ -45,6 +81,164 @@ object VirtualDisplayManager {
 
     @Volatile
     private var lastPingReply: String = ""
+
+    private val lastCropRects = java.util.concurrent.ConcurrentHashMap<String, IntArray>()
+
+    fun verifyBinderToken(context: Context, suppliedToken: String): Boolean {
+        val expected = getOrCreateToken(context)
+        if (expected.isEmpty() || suppliedToken.isEmpty()) return false
+        return MessageDigest.isEqual(
+            expected.toByteArray(StandardCharsets.UTF_8),
+            suppliedToken.toByteArray(StandardCharsets.UTF_8)
+        )
+    }
+
+    fun onDaemonBinderReceived(binder: IBinder?) {
+        val prevBinder = daemonBinder
+        val prevRecipient = daemonDeathRecipient
+        if (prevBinder != null && prevRecipient != null) {
+            runCatching { prevBinder.unlinkToDeath(prevRecipient, 0) }
+        }
+        daemonBinder = binder
+        daemonDeathRecipient = null
+        if (binder != null && binder.isBinderAlive) {
+            val recipient = IBinder.DeathRecipient {
+                if (daemonBinder === binder) {
+                    daemonBinder = null
+                    daemonDeathRecipient = null
+                    directSurfacePackages.clear()
+                    directSurfaceCropRects.clear()
+                }
+            }
+            if (runCatching { binder.linkToDeath(recipient, 0); true }.getOrDefault(false)) {
+                daemonDeathRecipient = recipient
+            }
+        }
+    }
+
+    suspend fun ensureDaemonBinder(context: Context): IBinder? = withContext(Dispatchers.IO) {
+        daemonBinder?.takeIf { it.isBinderAlive }?.let { return@withContext it }
+        getOrCreateToken(context)
+        val reply = sendLine("PUSH_BINDER ${context.packageName}", connectTimeoutMs = 1500, readTimeoutMs = 3000)
+        if (reply == "OK") {
+            repeat(12) {
+                daemonBinder?.takeIf { it.isBinderAlive }?.let { return@withContext it }
+                delay(50L)
+            }
+        }
+        daemonBinder?.takeIf { it.isBinderAlive }
+    }
+
+    suspend fun attachDirectSurface(
+        context: Context,
+        packageName: String,
+        surface: Surface
+    ): DirectSurfaceResult = withContext(Dispatchers.IO) {
+        if (!surface.isValid) return@withContext DirectSurfaceResult(false)
+        val binder = ensureDaemonBinder(context) ?: return@withContext DirectSurfaceResult(false)
+        val token = getOrCreateToken(context)
+        val key = sanitizeKey(packageName)
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        try {
+            data.writeInterfaceToken(BINDER_DESCRIPTOR)
+            data.writeString(token)
+            data.writeString(key)
+            data.writeStrongBinder(clientDeathToken)
+            data.writeInt(1)
+            surface.writeToParcel(data, 0)
+            val sent = binder.transact(TX_ATTACH_SURFACE, data, reply, 0)
+            if (!sent) return@withContext DirectSurfaceResult(false)
+            reply.readException()
+            val ok = reply.readInt() == 1
+            val w = reply.readInt().takeIf { it > 0 } ?: DEFAULT_WIDTH
+            val h = reply.readInt().takeIf { it > 0 } ?: DEFAULT_HEIGHT
+            val crop = if (reply.dataAvail() >= 16) {
+                val cl = reply.readInt()
+                val ct = reply.readInt()
+                val cr = reply.readInt()
+                val cb = reply.readInt()
+                if (cl >= 0 && ct >= 0 && cr > cl && cb > ct) intArrayOf(cl, ct, cr, cb) else null
+            } else null
+            if (ok) {
+                directSurfacePackages.add(key)
+                if (crop != null) directSurfaceCropRects[key] = crop else directSurfaceCropRects.remove(key)
+            } else {
+                directSurfacePackages.remove(key)
+                directSurfaceCropRects.remove(key)
+            }
+            DirectSurfaceResult(attached = ok, width = w, height = h, cropRect = crop)
+        } catch (_: Throwable) {
+            directSurfacePackages.remove(key)
+            directSurfaceCropRects.remove(key)
+            DirectSurfaceResult(false)
+        } finally {
+            data.recycle()
+            reply.recycle()
+        }
+    }
+
+    fun setDirectSurfaceCrop(packageName: String, crop: IntArray?) {
+        val key = sanitizeKey(packageName)
+        if (crop != null && crop.size == 4 && crop[2] > crop[0] && crop[3] > crop[1]) {
+            directSurfaceCropRects[key] = crop.copyOf()
+        } else {
+            directSurfaceCropRects.remove(key)
+        }
+    }
+
+    suspend fun querySessionCrop(packageName: String): SessionCropInfo? = withContext(Dispatchers.IO) {
+        val binder = daemonBinder?.takeIf { it.isBinderAlive } ?: return@withContext null
+        val key = sanitizeKey(packageName)
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        try {
+            data.writeInterfaceToken(BINDER_DESCRIPTOR)
+            data.writeString(authToken)
+            data.writeString(key)
+            if (!binder.transact(TX_GET_SESSION_INFO, data, reply, 0)) return@withContext null
+            reply.readException()
+            val exists = reply.readInt() == 1
+            val w = reply.readInt().takeIf { it > 0 } ?: DEFAULT_WIDTH
+            val h = reply.readInt().takeIf { it > 0 } ?: DEFAULT_HEIGHT
+            reply.readInt() // canAttachDirectSurface
+            val crop = if (reply.dataAvail() >= 16) {
+                val cl = reply.readInt()
+                val ct = reply.readInt()
+                val cr = reply.readInt()
+                val cb = reply.readInt()
+                if (cl >= 0 && ct >= 0 && cr > cl && cb > ct) intArrayOf(cl, ct, cr, cb) else null
+            } else null
+            SessionCropInfo(exists = exists, width = w, height = h, cropRect = crop)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            data.recycle()
+            reply.recycle()
+        }
+    }
+
+    suspend fun detachDirectSurface(packageName: String) = withContext(Dispatchers.IO) {
+        val key = sanitizeKey(packageName)
+        directSurfacePackages.remove(key)
+        directSurfaceCropRects.remove(key)
+        val binder = daemonBinder?.takeIf { it.isBinderAlive } ?: return@withContext
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        try {
+            data.writeInterfaceToken(BINDER_DESCRIPTOR)
+            data.writeString(authToken)
+            data.writeString(key)
+            if (binder.transact(TX_DETACH_SURFACE, data, reply, 0)) {
+                reply.readException()
+            }
+        } catch (_: Throwable) {
+            // Daemon may have exited or reset; client surface cleanup continues safely.
+        } finally {
+            data.recycle()
+            reply.recycle()
+        }
+    }
 
     private fun getOrCreateToken(context: Context?): String {
         authToken.takeIf { it.isNotEmpty() }?.let { return it }
@@ -88,17 +282,84 @@ object VirtualDisplayManager {
         isHealthyPong(sendRawLine(formatAuthCmd("PING")))
     }
 
+    private fun discoverActivePortFromLog(): Int? {
+        val readyLine = RootHelper.runSuCommand(
+            "grep -m1 '^READY ' /data/local/tmp/ice_vdisp.log 2>/dev/null || true",
+            timeoutSec = 2L
+        ).output.trim()
+        val parsedPort = readyLine.split(' ').getOrNull(2)?.toIntOrNull()
+        return parsedPort?.takeIf { it in 1024..65535 }
+    }
+
+    private fun isDaemonPidAlive(): Boolean {
+        val out = RootHelper.runSuCommand(
+            "pid=\$(cat /data/local/tmp/ice_vdisp.pid 2>/dev/null); " +
+                "if [ -n \"\$pid\" ] && kill -0 \"\$pid\" 2>/dev/null; then echo YES; else echo NO; fi",
+            timeoutSec = 2L
+        ).output.trim()
+        return out == "YES"
+    }
+
+    private suspend fun pingWithRetry(
+        attempts: Int,
+        delayMs: Long,
+        connectTimeoutMs: Int = 2000,
+        readTimeoutMs: Int = 6000
+    ): String? {
+        var lastReply: String? = null
+        repeat(attempts) { idx ->
+            val reply = sendRawLine(
+                formatAuthCmd("PING"),
+                connectTimeoutMs = connectTimeoutMs,
+                readTimeoutMs = readTimeoutMs
+            )
+            lastReply = reply
+            if (isHealthyPong(reply)) return reply
+            if (reply != null && (reply.contains("AUTH_FAIL") || (reply.startsWith("PONG ") && !reply.startsWith("PONG $EXPECTED_PROTO ")))) {
+                return reply
+            }
+            if (idx < attempts - 1) delay(delayMs)
+        }
+        return lastReply
+    }
+
     suspend fun ensureDaemonRunning(context: Context): Result<Unit> = daemonMutex.withLock {
         withContext(Dispatchers.IO) {
             val token = getOrCreateToken(context)
-            val pingReply = sendRawLine(formatAuthCmd("PING"))
+            var pingReply = pingWithRetry(attempts = 3, delayMs = 350L)
             if (isHealthyPong(pingReply)) {
                 return@withContext Result.success(Unit)
             }
 
-            // If no healthy v3 daemon responds, force-clean any stale/zombie daemon before restarting
+            // Before killing anything, check if the daemon fell back to an alternate port in ice_vdisp.log
+            val mismatchReply = pingReply != null &&
+                (pingReply.contains("AUTH_FAIL") || (pingReply.startsWith("PONG ") && !pingReply.startsWith("PONG $EXPECTED_PROTO ")))
+            if (!mismatchReply) {
+                val logPort = discoverActivePortFromLog()
+                if (logPort != null && logPort != activePort) {
+                    activePort = logPort
+                    pingReply = pingWithRetry(attempts = 2, delayMs = 300L)
+                    if (isHealthyPong(pingReply)) {
+                        return@withContext Result.success(Unit)
+                    }
+                }
+                // If PID is still alive and just busy under heavy multi-clone load, wait longer instead of nuking all live displays
+                if (isDaemonPidAlive()) {
+                    pingReply = pingWithRetry(
+                        attempts = 4,
+                        delayMs = 500L,
+                        connectTimeoutMs = 2500,
+                        readTimeoutMs = 8000
+                    )
+                    if (isHealthyPong(pingReply)) {
+                        return@withContext Result.success(Unit)
+                    }
+                }
+            }
+
+            // Only force-clean when daemon is genuinely dead, incompatible, or persistently unresponsive
             if (pingReply != null && pingReply.startsWith("PONG")) {
-                sendRawLine(formatAuthCmd("SHUTDOWN"))
+                sendRawLine(formatAuthCmd("SHUTDOWN"), connectTimeoutMs = 1500, readTimeoutMs = 2500)
             }
             val killCmd = "if [ -f /data/local/tmp/ice_vdisp.pid ]; then " +
                 "kill -9 \$(cat /data/local/tmp/ice_vdisp.pid) 2>/dev/null || true; " +
@@ -114,6 +375,7 @@ object VirtualDisplayManager {
             val apkPath = context.applicationInfo.sourceDir
             val qApk = "'" + apkPath.replace("'", "'\"'\"'") + "'"
             val qTok = "'" + token.replace("'", "'\"'\"'") + "'"
+            val qAppPkg = "'" + context.packageName.replace("'", "'\"'\"'") + "'"
             val daemonClass = RootVirtualDisplayDaemon::class.java.name
             val appProc = if (java.io.File("/system/bin/app_process64").exists()) {
                 "/system/bin/app_process64"
@@ -131,8 +393,9 @@ object VirtualDisplayManager {
                 "cat > $runScript <<'ICE_EOF'\n" +
                     "#!/system/bin/sh\n" +
                     "export ICE_VDISP_TOKEN=$qTok\n" +
+                    "export ICE_VDISP_APP_PKG=$qAppPkg\n" +
                     "export CLASSPATH=$qApk\n" +
-                    "exec $appProc /system/bin $daemonClass $PORT $qTok\n" +
+                    "exec $appProc /system/bin $daemonClass $PORT $qTok $qAppPkg\n" +
                     "ICE_EOF\n" +
                     "chmod 755 $runScript"
             val startCmd =
@@ -161,14 +424,9 @@ object VirtualDisplayManager {
             lastSocketError = ""
             repeat(25) { attempt ->
                 delay(200L)
-                // If daemon fell back to another port (e.g. 18083), read it from READY line in log
-                if (attempt >= 1) {
-                    val readyLine = RootHelper.runSuCommand(
-                        "grep -m1 '^READY ' /data/local/tmp/ice_vdisp.log 2>/dev/null || true",
-                        timeoutSec = 2L
-                    ).output.trim()
-                    val parsedPort = readyLine.split(' ').getOrNull(2)?.toIntOrNull()
-                    if (parsedPort != null && parsedPort in 1024..65535) {
+                // Check fallback port from READY line without spawning su on every single loop tick
+                if (attempt == 1 || attempt % 3 == 0) {
+                    discoverActivePortFromLog()?.let { parsedPort ->
                         activePort = parsedPort
                     }
                 }
@@ -205,7 +463,7 @@ object VirtualDisplayManager {
         dpi: Int = DEFAULT_DPI
     ): Result<Int> {
         val ready = ensureDaemonRunning(context)
-        if (ready.isFailure) return Result.failure(ready.exceptionOrNull()!!)
+        if (ready.isFailure) return Result.failure(ready.exceptionOrNull() ?: IllegalStateException("VirtualDisplay daemon failed"))
         return withContext(Dispatchers.IO) {
             val key = sanitizeKey(packageName)
             val reply = sendLine("CREATE $key $width $height $dpi")
@@ -218,15 +476,52 @@ object VirtualDisplayManager {
         }
     }
 
+    suspend fun listDisplays(context: Context? = null): Map<String, Int> = withContext(Dispatchers.IO) {
+        if (context != null) {
+            getOrCreateToken(context)
+        }
+        var reply = sendLine("LIST", connectTimeoutMs = 1800, readTimeoutMs = 4500)
+        if (reply == null || !reply.startsWith("OK")) {
+            discoverActivePortFromLog()?.let { parsedPort ->
+                if (parsedPort != activePort) {
+                    activePort = parsedPort
+                    reply = sendLine("LIST", connectTimeoutMs = 1800, readTimeoutMs = 4500)
+                }
+            }
+        }
+        val finalReply = reply ?: return@withContext emptyMap()
+        if (!finalReply.startsWith("OK")) return@withContext emptyMap()
+        val body = finalReply.removePrefix("OK").trim()
+        if (body.isEmpty()) return@withContext emptyMap()
+        val out = LinkedHashMap<String, Int>()
+        body.split(',').forEach { pair ->
+            val sep = pair.indexOf('=')
+            if (sep <= 0) return@forEach
+            val key = pair.substring(0, sep).trim()
+            val id = pair.substring(sep + 1).trim().toIntOrNull()
+            if (key.isNotEmpty() && id != null && id > 0) {
+                out[key] = id
+            }
+        }
+        out
+    }
+
     suspend fun destroyDisplay(packageName: String) = withContext(Dispatchers.IO) {
         val key = sanitizeKey(packageName)
+        directSurfacePackages.remove(key)
+        directSurfaceCropRects.remove(key)
+        lastCropRects.remove(key)
         sendLine("DESTROY $key")
         Unit
     }
 
     suspend fun destroyAllDisplays() = withContext(Dispatchers.IO) {
+        directSurfacePackages.clear()
+        directSurfaceCropRects.clear()
+        lastCropRects.clear()
         sendLine("DESTROY_ALL")
         sendLine("SHUTDOWN")
+        onDaemonBinderReceived(null)
         Unit
     }
 
@@ -234,8 +529,8 @@ object VirtualDisplayManager {
         val key = sanitizeKey(packageName)
         try {
             Socket().use { sock ->
-                sock.connect(InetSocketAddress("127.0.0.1", activePort), 1200)
-                sock.soTimeout = 2500
+                sock.connect(InetSocketAddress("127.0.0.1", activePort), 1800)
+                sock.soTimeout = 3500
                 val out = DataOutputStream(BufferedOutputStream(sock.getOutputStream()))
                 val input = DataInputStream(BufferedInputStream(sock.getInputStream()))
                 val cmd = formatAuthCmd("FRAME $key $quality")
@@ -243,11 +538,29 @@ object VirtualDisplayManager {
                 out.flush()
                 val header = readLineAscii(input) ?: return@withContext null
                 if (!header.startsWith("FRAME ")) return@withContext null
-                val len = header.removePrefix("FRAME ").trim().toIntOrNull() ?: return@withContext null
+                val headerParts = header.trim().split(' ')
+                val len = headerParts.getOrNull(1)?.toIntOrNull() ?: return@withContext null
                 if (len <= 0 || len > 5 * 1024 * 1024) return@withContext null
+                if (headerParts.size >= 6) {
+                    val cl = headerParts[2].toIntOrNull()
+                    val ct = headerParts[3].toIntOrNull()
+                    val cr = headerParts[4].toIntOrNull()
+                    val cb = headerParts[5].toIntOrNull()
+                    if (cl != null && ct != null && cr != null && cb != null && cl >= 0 && ct >= 0 && cr > cl && cb > ct) {
+                        lastCropRects[key] = intArrayOf(cl, ct, cr, cb)
+                    } else {
+                        lastCropRects.remove(key)
+                    }
+                } else {
+                    lastCropRects.remove(key)
+                }
                 val bytes = ByteArray(len)
                 input.readFully(bytes)
-                BitmapFactory.decodeByteArray(bytes, 0, len)
+                val opts = BitmapFactory.Options().apply {
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                    inMutable = false
+                }
+                BitmapFactory.decodeByteArray(bytes, 0, len, opts)
             }
         } catch (_: Throwable) {
             null
@@ -264,8 +577,11 @@ object VirtualDisplayManager {
         height: Int = DEFAULT_HEIGHT
     ): Boolean = withContext(Dispatchers.IO) {
         val key = sanitizeKey(packageName)
-        val x = (normX.coerceIn(0f, 1f) * width)
-        val y = (normY.coerceIn(0f, 1f) * height)
+        val crop = if (directSurfacePackages.contains(key)) directSurfaceCropRects[key] else lastCropRects[key]
+        val nx = normX.coerceIn(0f, 1f)
+        val ny = normY.coerceIn(0f, 1f)
+        val x = if (crop != null && crop.size == 4) crop[0] + nx * (crop[2] - crop[0]) else nx * width
+        val y = if (crop != null && crop.size == 4) crop[1] + ny * (crop[3] - crop[1]) else ny * height
         val reply = sendLine("TOUCH $key $action $x $y $downTimeMs")
         reply == "OK" || reply == "FALLBACK"
     }
@@ -295,10 +611,15 @@ object VirtualDisplayManager {
         height: Int = DEFAULT_HEIGHT
     ): Boolean = withContext(Dispatchers.IO) {
         val key = sanitizeKey(packageName)
-        val x1 = (normX1.coerceIn(0f, 1f) * width).toInt()
-        val y1 = (normY1.coerceIn(0f, 1f) * height).toInt()
-        val x2 = (normX2.coerceIn(0f, 1f) * width).toInt()
-        val y2 = (normY2.coerceIn(0f, 1f) * height).toInt()
+        val crop = if (directSurfacePackages.contains(key)) directSurfaceCropRects[key] else lastCropRects[key]
+        val nx1 = normX1.coerceIn(0f, 1f)
+        val ny1 = normY1.coerceIn(0f, 1f)
+        val nx2 = normX2.coerceIn(0f, 1f)
+        val ny2 = normY2.coerceIn(0f, 1f)
+        val x1 = (if (crop != null && crop.size == 4) crop[0] + nx1 * (crop[2] - crop[0]) else nx1 * width).toInt()
+        val y1 = (if (crop != null && crop.size == 4) crop[1] + ny1 * (crop[3] - crop[1]) else ny1 * height).toInt()
+        val x2 = (if (crop != null && crop.size == 4) crop[0] + nx2 * (crop[2] - crop[0]) else nx2 * width).toInt()
+        val y2 = (if (crop != null && crop.size == 4) crop[1] + ny2 * (crop[3] - crop[1]) else ny2 * height).toInt()
         sendLine("SWIPE $key $x1 $y1 $x2 $y2 $durationMs")?.startsWith("OK") == true
     }
 
@@ -312,15 +633,71 @@ object VirtualDisplayManager {
         val clean = text.replace("\n", " ").replace("\r", "").trim()
         if (clean.isEmpty()) return@withContext false
         val key = sanitizeKey(packageName)
-        sendLine("TEXT $key $clean")?.startsWith("OK") == true
+        val reply = sendLine("TEXT $key $clean")
+        reply?.startsWith("OK") == true || reply == "FALLBACK"
     }
 
-    private fun sendLine(cmd: String): String? = sendRawLine(formatAuthCmd(cmd))
+    suspend fun forceFullscreen(packageName: String, taskId: Int = -1): Boolean = withContext(Dispatchers.IO) {
+        val key = sanitizeKey(packageName)
+        val reply = sendLine("FULLSCREEN $key $taskId")
+        reply == "OK" || reply == "FALLBACK"
+    }
 
-    private fun sendRawLine(cmd: String): String? = try {
+    /**
+     * Suppresses soft keyboard popups caused by clone input fields on Virtual Displays:
+     * - Re-applies WM IME hide policy on Android 11+ via daemon HIDE_IME when [reapplyPolicy] is true.
+     * - On Android 10 (where setDisplayImePolicy does not exist), detects visible keyboard via
+     *   `dumpsys input_method` (`mInputShown=true`, `mIsInputViewShown=true`, or non-zero `mImeWindowVis`)
+     *   and stops the active IME package without sending KEYCODE_BACK so clone dialogs stay open.
+     */
+    suspend fun hideImeIfShown(
+        excludePackage: String? = null,
+        reapplyPolicy: Boolean = false
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!imeHideInFlight.compareAndSet(false, true)) return@withContext false
+        try {
+            if (reapplyPolicy) {
+                runCatching { sendLine("HIDE_IME", connectTimeoutMs = 1000, readTimeoutMs = 1500) }
+            }
+            val safeExclude = excludePackage?.takeIf { it.matches(Regex("^[A-Za-z0-9._]+$")) }
+            val cmd = buildString {
+                append("IM=\$(dumpsys input_method 2>/dev/null); ")
+                append("if echo \"\$IM\" | grep -qE 'mInputShown=true|mIsInputViewShown=true|mImeWindowVis=0x[1-9a-fA-F]'; then ")
+                append("IME_PKG=\$(settings get secure default_input_method 2>/dev/null | cut -d/ -f1 | tr -d ' \\r\\n'); ")
+                append("if [ -z \"\$IME_PKG\" ] || [ \"\$IME_PKG\" = \"null\" ]; then ")
+                append("IME_PKG=\$(echo \"\$IM\" | sed -n 's/.*mCurMethodId=\\([^/[:space:]]*\\).*/\\1/p' | head -n 1 | tr -d ' \\r\\n'); ")
+                append("fi; ")
+                append("case \"\$IME_PKG\" in ''|null|android|com.android.systemui")
+                if (!safeExclude.isNullOrBlank()) {
+                    append('|').append(safeExclude)
+                }
+                append(") echo SKIP ;; ")
+                append("*) am force-stop \"\$IME_PKG\" >/dev/null 2>&1 && echo KILLED || echo FAIL ;; ")
+                append("esac; else echo HIDDEN; fi")
+            }
+            val res = RootHelper.runSuCommand(cmd, timeoutSec = 3L)
+            res.output.contains("KILLED")
+        } catch (_: Throwable) {
+            false
+        } finally {
+            imeHideInFlight.set(false)
+        }
+    }
+
+    private fun sendLine(
+        cmd: String,
+        connectTimeoutMs: Int = 2000,
+        readTimeoutMs: Int = 6000
+    ): String? = sendRawLine(formatAuthCmd(cmd), connectTimeoutMs, readTimeoutMs)
+
+    private fun sendRawLine(
+        cmd: String,
+        connectTimeoutMs: Int = 2000,
+        readTimeoutMs: Int = 6000
+    ): String? = try {
         Socket().use { sock ->
-            sock.connect(InetSocketAddress("127.0.0.1", activePort), 1200)
-            sock.soTimeout = 3500
+            sock.connect(InetSocketAddress("127.0.0.1", activePort), connectTimeoutMs)
+            sock.soTimeout = readTimeoutMs
             val out = DataOutputStream(BufferedOutputStream(sock.getOutputStream()))
             val input = DataInputStream(BufferedInputStream(sock.getInputStream()))
             out.write((cmd + "\n").toByteArray(StandardCharsets.UTF_8))

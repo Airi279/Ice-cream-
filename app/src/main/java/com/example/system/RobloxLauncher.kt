@@ -16,6 +16,9 @@ object RobloxLauncher {
     private val LINK_CODE_REGEX = Regex("""(?:privateServerLinkCode|linkCode)=([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
     private val DIGITS_ONLY_REGEX = Regex("""^\d+$""")
 
+    @Volatile
+    private var displayWindowingModeSupported: Boolean? = null
+
     /**
      * Scans all installed Roblox & renamed clone apps using 3 signals:
      * 1) Apps handling the roblox:// deep-link scheme (catches renamed clones like free.hotdogdott1)
@@ -181,23 +184,32 @@ object RobloxLauncher {
                     else ->
                         "am start --display $displayId -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p $qPkg"
                 }
-                var activeCmd = baseCmd.replaceFirst(
-                    "--display $displayId ",
-                    "--display $displayId --windowingMode 1 "
-                )
-                var res = RootHelper.runSuCommand(activeCmd, timeoutSec = 8L)
+                val tryWindowingMode = displayWindowingModeSupported != false
+                var activeCmd = if (tryWindowingMode) {
+                    baseCmd.replaceFirst(
+                        "--display $displayId ",
+                        "--display $displayId --windowingMode 1 "
+                    )
+                } else {
+                    baseCmd
+                }
+                var res = RootHelper.runSuCommand(activeCmd, timeoutSec = 12L)
                 var outLower = res.output.lowercase()
-                if (outLower.contains("unknown option") || outLower.contains("windowingmode")) {
-                    activeCmd = baseCmd
-                    res = RootHelper.runSuCommand(activeCmd, timeoutSec = 8L)
-                    outLower = res.output.lowercase()
+                if (tryWindowingMode) {
+                    if (outLower.contains("unknown option") || outLower.contains("windowingmode")) {
+                        displayWindowingModeSupported = false
+                        activeCmd = baseCmd
+                        res = RootHelper.runSuCommand(activeCmd, timeoutSec = 12L)
+                        outLower = res.output.lowercase()
+                    } else if (res.exitCode == 0) {
+                        displayWindowingModeSupported = true
+                    }
                 }
                 val alreadyOnOtherDisplay = outLower.contains("warning: activity not started") ||
                     outLower.contains("delivered to currently running")
                 if (alreadyOnOtherDisplay) {
-                    RootHelper.runSuCommand("am force-stop $qPkg", timeoutSec = 5L)
-                    Thread.sleep(350L)
-                    res = RootHelper.runSuCommand(activeCmd, timeoutSec = 8L)
+                    RootHelper.forceStopAndWaitBlocking(account.packageName, maxWaitMs = 2000L)
+                    res = RootHelper.runSuCommand(activeCmd, timeoutSec = 12L)
                     outLower = res.output.lowercase()
                 }
                 val launchOk = res.exitCode == 0 &&
